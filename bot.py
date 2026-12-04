@@ -3739,6 +3739,7 @@ async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop("broadcast_step", None)
     context.user_data.pop("broadcast_button_draft", None)
     context.user_data.pop("broadcast_button_index", None)
+    context.user_data.pop("broadcast_builder", None)
     await update.message.reply_text(
         "📣 Управление рассылками. Выбери действие:",
         reply_markup=_bc_manager_keyboard(),
@@ -3754,6 +3755,7 @@ async def cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop("broadcast_step", None)
     context.user_data.pop("broadcast_button_draft", None)
     context.user_data.pop("broadcast_button_index", None)
+    context.user_data.pop("broadcast_builder", None)
     context.user_data.pop("awaiting_admin_unlimited_username", None)
     if was_broadcast_input:
         await update.message.reply_text(
@@ -3792,7 +3794,8 @@ async def _bc_render_preview(bot, chat_id: int, campaign):
 
 def _bc_editor_keyboard(campaign_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("✏️ Изменить содержимое", callback_data=f"bc:content:{campaign_id}")],
+        [InlineKeyboardButton("✏️ Изменить текст", callback_data=f"bc:builder_edit:text:{campaign_id}")],
+        [InlineKeyboardButton("🖼 Изменить фотографию", callback_data=f"bc:builder_edit:photo:{campaign_id}")],
         [InlineKeyboardButton("🔘 Настроить inline-кнопки", callback_data=f"bc:buttons:{campaign_id}")],
         [InlineKeyboardButton("👁 Предпросмотр", callback_data=f"bc:preview:{campaign_id}")],
         [InlineKeyboardButton("🗑 Удалить черновик", callback_data=f"bc:delete_draft:{campaign_id}")],
@@ -3800,16 +3803,81 @@ def _bc_editor_keyboard(campaign_id: int) -> InlineKeyboardMarkup:
     ])
 
 
+def _bc_builder_keyboard(campaign_id: int, stage: str, added_button: bool = False) -> InlineKeyboardMarkup:
+    rows = []
+    if stage == "photo":
+        rows.append([InlineKeyboardButton("Далее", callback_data=f"bc:builder_next:photo:{campaign_id}")])
+    elif stage == "text":
+        rows.append([InlineKeyboardButton("⬅️ Назад", callback_data=f"bc:builder_back:photo:{campaign_id}")])
+        rows.append([InlineKeyboardButton("Далее", callback_data=f"bc:builder_next:text:{campaign_id}")])
+    else:
+        if added_button:
+            rows.append([InlineKeyboardButton("➕ Добавить следующую кнопку", callback_data=f"bc:builder_add_button:{campaign_id}")])
+            rows.append([InlineKeyboardButton("✅ Завершить", callback_data=f"bc:builder_next:buttons:{campaign_id}")])
+        else:
+            rows.append([InlineKeyboardButton("➕ Добавить кнопку", callback_data=f"bc:builder_add_button:{campaign_id}")])
+            rows.append([InlineKeyboardButton("Пропустить", callback_data=f"bc:builder_next:buttons:{campaign_id}")])
+        rows.append([InlineKeyboardButton("⬅️ Назад", callback_data=f"bc:builder_back:text:{campaign_id}")])
+    rows.append([InlineKeyboardButton("❌ Отмена", callback_data=f"bc:cancel:{campaign_id}")])
+    return InlineKeyboardMarkup(rows)
+
+
+def _bc_builder_prompt(campaign, stage: str, added_button: bool = False) -> str:
+    campaign_id = int(campaign["id"])
+    if stage == "photo":
+        text = f"Шаг 1/3 · Рассылка #{campaign_id}\nОтправь фотографию для рассылки или нажми Далее, чтобы пропустить."
+    elif stage == "text":
+        text = f"Шаг 2/3 · Рассылка #{campaign_id}\nОтправь текст сообщения или нажми Далее, чтобы пропустить."
+    elif added_button:
+        text = f"Кнопка добавлена. Добавим ещё одну к рассылке #{campaign_id}?"
+    else:
+        text = f"Шаг 3/3 · Рассылка #{campaign_id}\nДобавим кнопки к сообщению?"
+    return text
+
+
+def _bc_has_content(campaign) -> bool:
+    return bool(campaign["photo_file_id"] or (campaign["body"] or "").strip())
+
+
+def _bc_preview_keyboard(campaign_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🚀 Запустить рассылку", callback_data=f"bc:launch:{campaign_id}")],
+        [InlineKeyboardButton("✏️ Изменить сообщение", callback_data=f"bc:builder_edit:text:{campaign_id}")],
+        [InlineKeyboardButton("🖼 Изменить фотографию", callback_data=f"bc:builder_edit:photo:{campaign_id}")],
+        [InlineKeyboardButton("🔘 Изменить кнопки", callback_data=f"bc:buttons:{campaign_id}")],
+        [InlineKeyboardButton("❌ Отменить создание", callback_data=f"bc:cancel:{campaign_id}")],
+    ])
+
+
+async def _bc_show_preview(message, bot, campaign):
+    if not _bc_has_content(campaign):
+        await message.reply_text(
+            "Пустую рассылку запустить нельзя. Добавь фотографию или текст.",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("🖼 Добавить фотографию", callback_data=f"bc:builder_edit:photo:{campaign['id']}")],
+                [InlineKeyboardButton("✏️ Добавить текст", callback_data=f"bc:builder_edit:text:{campaign['id']}")],
+                [InlineKeyboardButton("❌ Отменить создание", callback_data=f"bc:cancel:{campaign['id']}")],
+            ]),
+        )
+        return False
+    await _bc_render_preview(bot, message.chat_id, campaign)
+    await message.reply_text(
+        "Предпросмотр рассылки. Получатели пока ничего не получили.",
+        reply_markup=_bc_preview_keyboard(int(campaign["id"])),
+    )
+    return True
+
+
 async def _bc_show_editor(message, campaign):
-    body = campaign["body"] or "(пусто)"
+    body = campaign["body"] or "(нет)"
     if len(body) > 500:
         body = body[:497] + "…"
-    kind = "фото" if campaign["message_type"] == "photo" else "текст"
+    photo = "есть" if campaign["photo_file_id"] else "нет"
     buttons_count = sum(len(row) for row in _bc_buttons(campaign))
     await message.reply_text(
         f"Черновик рассылки #{campaign['id']}\n"
-        f"Тип: {kind}\n"
-        f"Содержимое: {body}\n"
+        f"Фотография: {photo}\n"
+        f"Текст: {body}\n"
         f"Inline-кнопок: {buttons_count}\n\n"
         "Продолжи настройку:",
         reply_markup=_bc_editor_keyboard(int(campaign["id"])),
@@ -3817,15 +3885,15 @@ async def _bc_show_editor(message, campaign):
 
 
 async def _bc_send_editor(query, campaign):
-    body = campaign["body"] or "(пусто)"
+    body = campaign["body"] or "(нет)"
     if len(body) > 500:
         body = body[:497] + "…"
-    kind = "фото" if campaign["message_type"] == "photo" else "текст"
+    photo = "есть" if campaign["photo_file_id"] else "нет"
     buttons_count = sum(len(row) for row in _bc_buttons(campaign))
     await query.edit_message_text(
         f"Черновик рассылки #{campaign['id']}\n"
-        f"Тип: {kind}\n"
-        f"Содержимое: {body}\n"
+        f"Фотография: {photo}\n"
+        f"Текст: {body}\n"
         f"Inline-кнопок: {buttons_count}\n\n"
         "Продолжи настройку:",
         reply_markup=_bc_editor_keyboard(int(campaign["id"])),
@@ -3850,6 +3918,8 @@ def _bc_buttons_keyboard(campaign_id: int, button_rows: list[list[dict]], page: 
     if nav:
         rows.append(nav)
     rows.append([InlineKeyboardButton("➕ Добавить кнопку", callback_data=f"bc:button_add:{campaign_id}")])
+    rows.append([InlineKeyboardButton("👁 К предпросмотру", callback_data=f"bc:builder_preview:{campaign_id}")])
+    rows.append([InlineKeyboardButton("❌ Отменить создание", callback_data=f"bc:cancel:{campaign_id}")])
     rows.append([InlineKeyboardButton("↩️ К черновику", callback_data=f"bc:edit:{campaign_id}")])
     return InlineKeyboardMarkup(rows)
 
@@ -4309,6 +4379,7 @@ async def _bc_edit_campaign(query, campaign_id: int, context: ContextTypes.DEFAU
         await query.edit_message_text("Черновик уже нельзя редактировать.")
         return
     context.user_data["broadcast_campaign_id"] = campaign_id
+    context.user_data["broadcast_builder"] = True
     context.user_data.pop("broadcast_step", None)
     await _bc_send_editor(query, campaign)
 
@@ -4328,7 +4399,7 @@ async def _bc_start_campaign_confirm(query, campaign_id: int):
             if campaign["status"] == "pending" and campaign["started_at"]:
                 await query.edit_message_text("Эта рассылка уже подтверждена и ожидает запуска.")
                 return
-            if not campaign["message_type"] or not (campaign["photo_file_id"] if campaign["message_type"] == "photo" else campaign["body"]):
+            if not campaign["message_type"] or not _bc_has_content(campaign):
                 await query.edit_message_text("Сначала добавь содержимое рассылки.")
                 return
             if not campaign["recipients_snapshotted"]:
@@ -4414,6 +4485,7 @@ async def broadcast_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         context.user_data.pop("broadcast_step", None)
         context.user_data.pop("broadcast_button_draft", None)
         context.user_data.pop("broadcast_button_index", None)
+        context.user_data.pop("broadcast_builder", None)
         await query.edit_message_text("📣 Управление рассылками:", reply_markup=_bc_manager_keyboard())
         return
     if action == "create":
@@ -4425,14 +4497,12 @@ async def broadcast_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         context.user_data.pop("broadcast_button_draft", None)
         context.user_data.pop("broadcast_button_index", None)
         context.user_data["broadcast_campaign_id"] = campaign_id
-        context.user_data["broadcast_step"] = "type"
+        context.user_data["broadcast_builder"] = True
+        context.user_data["broadcast_step"] = "builder_photo"
+        campaign = {"id": campaign_id}
         await query.edit_message_text(
-            f"Создаём черновик рассылки #{campaign_id}. Выбери тип:",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("📝 Обычный текст", callback_data=f"bc:type:text:{campaign_id}")],
-                [InlineKeyboardButton("📷 Фото", callback_data=f"bc:type:photo:{campaign_id}")],
-                [InlineKeyboardButton("❌ Отменить", callback_data=f"bc:cancel:{campaign_id}")],
-            ]),
+            _bc_builder_prompt(campaign, "photo"),
+            reply_markup=_bc_builder_keyboard(campaign_id, "photo"),
         )
         return
     if action == "list" and len(parts) == 4:
@@ -4443,39 +4513,161 @@ async def broadcast_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         if campaign:
             await _bc_show_detail(query, campaign)
         return
-    if action == "type" and len(parts) == 4:
-        campaign_id = int(parts[3])
-        message_type = parts[2]
-        if message_type not in {"text", "photo"}:
-            return
-        await db_execute(
-            "UPDATE broadcast_campaigns SET message_type = $2, body = NULL, photo_file_id = NULL, updated_at = now() WHERE id = $1 AND status = 'draft'",
-            (campaign_id, message_type),
-        )
-        context.user_data["broadcast_campaign_id"] = campaign_id
-        context.user_data["broadcast_step"] = "content_text" if message_type == "text" else "content_photo"
-        limit = BC_MAX_TEXT if message_type == "text" else BC_MAX_CAPTION
-        prompt = "Отправь текст рассылки" if message_type == "text" else "Отправь фотографию. Подпись необязательна"
-        await query.edit_message_text(
-            f"{prompt}. Максимум {limit} символов для текста/подписи.\n/cancel — выйти, сохранив черновик.",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("↩️ К черновику", callback_data=f"bc:edit:{campaign_id}")]]),
-        )
-        return
     if action == "content" and len(parts) == 3:
-        campaign = await _bc_get_campaign(int(parts[2]))
+        campaign_id = int(parts[2])
+        campaign = await _bc_get_campaign(campaign_id)
         if not campaign or campaign["status"] != "draft":
             await query.edit_message_text("Черновик уже нельзя редактировать.")
             return
-        context.user_data["broadcast_campaign_id"] = int(campaign["id"])
-        context.user_data["broadcast_step"] = "content_text" if campaign["message_type"] == "text" else "content_photo"
-        prompt = "Пришли новый текст" if campaign["message_type"] == "text" else "Пришли новое фото с подписью или без неё"
+        context.user_data["broadcast_campaign_id"] = campaign_id
+        context.user_data["broadcast_builder"] = True
+        context.user_data["broadcast_step"] = "builder_edit_text"
         await query.edit_message_text(
-            f"{prompt}. Предыдущие данные сохранятся, пока не отправишь замену.",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("↩️ К черновику", callback_data=f"bc:edit:{campaign['id']}")]]),
+            f"Отправь новый текст сообщения (до {BC_MAX_CAPTION if campaign['photo_file_id'] else BC_MAX_TEXT} символов). Текущий текст сохранится, пока не пришлёшь замену.",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("🗑 Удалить текст", callback_data=f"bc:builder_remove:text:{campaign_id}")],
+                [InlineKeyboardButton("✅ Готово", callback_data=f"bc:builder_preview:{campaign_id}")],
+                [InlineKeyboardButton("↩️ Назад к предпросмотру", callback_data=f"bc:builder_preview:{campaign_id}")],
+                [InlineKeyboardButton("❌ Отменить создание", callback_data=f"bc:cancel:{campaign_id}")],
+            ]),
         )
         return
     if action == "edit" and len(parts) == 3:
         await _bc_edit_campaign(query, int(parts[2]), context)
+        return
+    if action == "builder_next" and len(parts) == 4:
+        stage, campaign_id = parts[2], int(parts[3])
+        campaign = await _bc_get_campaign(campaign_id)
+        if not campaign or campaign["status"] != "draft":
+            await query.edit_message_text("Черновик уже нельзя редактировать.")
+            return
+        context.user_data["broadcast_campaign_id"] = campaign_id
+        context.user_data["broadcast_builder"] = True
+        if stage == "photo":
+            context.user_data["broadcast_step"] = "builder_text"
+            await query.edit_message_text(_bc_builder_prompt(campaign, "text"), reply_markup=_bc_builder_keyboard(campaign_id, "text"))
+        elif stage == "text":
+            context.user_data["broadcast_step"] = "builder_buttons"
+            await query.edit_message_text(_bc_builder_prompt(campaign, "buttons"), reply_markup=_bc_builder_keyboard(campaign_id, "buttons"))
+        elif stage == "buttons":
+            context.user_data.pop("broadcast_step", None)
+            if not _bc_has_content(campaign):
+                await query.edit_message_text(
+                    "Пустую рассылку запустить нельзя. Добавь фотографию или текст.",
+                    reply_markup=InlineKeyboardMarkup([
+                        [InlineKeyboardButton("🖼 Добавить фотографию", callback_data=f"bc:builder_edit:photo:{campaign_id}")],
+                        [InlineKeyboardButton("✏️ Добавить текст", callback_data=f"bc:builder_edit:text:{campaign_id}")],
+                        [InlineKeyboardButton("❌ Отменить создание", callback_data=f"bc:cancel:{campaign_id}")],
+                    ]),
+                )
+            else:
+                await _bc_show_preview(query.message, context.bot, campaign)
+        return
+    if action == "builder_back" and len(parts) == 4:
+        stage, campaign_id = parts[2], int(parts[3])
+        if stage not in {"photo", "text", "buttons"}:
+            return
+        campaign = await _bc_get_campaign(campaign_id)
+        if not campaign or campaign["status"] != "draft":
+            await query.edit_message_text("Черновик уже нельзя редактировать.")
+            return
+        context.user_data["broadcast_campaign_id"] = campaign_id
+        context.user_data["broadcast_builder"] = True
+        context.user_data["broadcast_step"] = f"builder_{stage}"
+        await query.edit_message_text(_bc_builder_prompt(campaign, stage), reply_markup=_bc_builder_keyboard(campaign_id, stage))
+        return
+    if action == "builder_add_button" and len(parts) == 3:
+        campaign_id = int(parts[2])
+        campaign = await _bc_get_campaign(campaign_id)
+        if not campaign or campaign["status"] != "draft":
+            await query.edit_message_text("Черновик уже нельзя редактировать.")
+            return
+        if sum(len(row) for row in _bc_buttons(campaign)) >= BC_MAX_BUTTONS:
+            await query.edit_message_text(
+                f"Достигнут лимит {BC_MAX_BUTTONS} inline-кнопок.",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("✅ Завершить", callback_data=f"bc:builder_next:buttons:{campaign_id}")],
+                    [InlineKeyboardButton("⬅️ Назад", callback_data=f"bc:builder_back:text:{campaign_id}")],
+                    [InlineKeyboardButton("❌ Отмена", callback_data=f"bc:cancel:{campaign_id}")],
+                ]),
+            )
+            return
+        context.user_data["broadcast_campaign_id"] = campaign_id
+        context.user_data["broadcast_builder"] = True
+        context.user_data["broadcast_step"] = "button_text"
+        context.user_data.pop("broadcast_button_index", None)
+        context.user_data.pop("broadcast_button_draft", None)
+        await query.edit_message_text(
+            "Отправь название кнопки (1–64 символа).",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("⬅️ Назад к кнопкам", callback_data=f"bc:builder_button_abort:{campaign_id}")],
+                [InlineKeyboardButton("❌ Отменить создание", callback_data=f"bc:cancel:{campaign_id}")],
+            ]),
+        )
+        return
+    if action == "builder_button_abort" and len(parts) == 3:
+        campaign_id = int(parts[2])
+        context.user_data.pop("broadcast_step", None)
+        context.user_data.pop("broadcast_button_draft", None)
+        context.user_data.pop("broadcast_button_index", None)
+        context.user_data["broadcast_campaign_id"] = campaign_id
+        context.user_data["broadcast_builder"] = True
+        campaign = await _bc_get_campaign(campaign_id)
+        if campaign and campaign["status"] == "draft":
+            await query.edit_message_text(_bc_builder_prompt(campaign, "buttons"), reply_markup=_bc_builder_keyboard(campaign_id, "buttons", added_button=bool(sum(map(len, _bc_buttons(campaign))))))
+        return
+    if action == "builder_edit" and len(parts) == 4:
+        field, campaign_id = parts[2], int(parts[3])
+        if field not in {"text", "photo"}:
+            return
+        campaign = await _bc_get_campaign(campaign_id)
+        if not campaign or campaign["status"] != "draft":
+            await query.edit_message_text("Черновик уже нельзя редактировать.")
+            return
+        context.user_data["broadcast_campaign_id"] = campaign_id
+        context.user_data["broadcast_builder"] = True
+        context.user_data["broadcast_step"] = "builder_edit_text" if field == "text" else "builder_edit_photo"
+        if field == "text":
+            prompt = f"Отправь текст сообщения (до {BC_MAX_CAPTION if campaign['photo_file_id'] else BC_MAX_TEXT} символов)."
+            rows = [[InlineKeyboardButton("🗑 Удалить текст", callback_data=f"bc:builder_remove:text:{campaign_id}")]]
+        else:
+            prompt = "Отправь новую фотографию для рассылки."
+            rows = [[InlineKeyboardButton("🗑 Удалить фотографию", callback_data=f"bc:builder_remove:photo:{campaign_id}")]]
+        rows.extend([
+            [InlineKeyboardButton("✅ Готово", callback_data=f"bc:builder_preview:{campaign_id}")],
+            [InlineKeyboardButton("↩️ Назад к предпросмотру", callback_data=f"bc:builder_preview:{campaign_id}")],
+            [InlineKeyboardButton("❌ Отменить создание", callback_data=f"bc:cancel:{campaign_id}")],
+        ])
+        await query.edit_message_text(prompt, reply_markup=InlineKeyboardMarkup(rows))
+        return
+    if action == "builder_remove" and len(parts) == 4:
+        field, campaign_id = parts[2], int(parts[3])
+        if field == "text":
+            await db_execute(
+                "UPDATE broadcast_campaigns SET body = NULL, message_type = CASE WHEN photo_file_id IS NOT NULL THEN 'photo' ELSE NULL END, updated_at = now() WHERE id = $1 AND status = 'draft'",
+                (campaign_id,),
+            )
+        elif field == "photo":
+            await db_execute(
+                "UPDATE broadcast_campaigns SET photo_file_id = NULL, message_type = CASE WHEN body IS NOT NULL AND body <> '' THEN 'text' ELSE NULL END, updated_at = now() WHERE id = $1 AND status = 'draft'",
+                (campaign_id,),
+            )
+        else:
+            return
+        context.user_data.pop("broadcast_step", None)
+        campaign = await _bc_get_campaign(campaign_id)
+        if campaign:
+            await _bc_show_preview(query.message, context.bot, campaign)
+        return
+    if action == "builder_preview" and len(parts) == 3:
+        campaign = await _bc_get_campaign(int(parts[2]))
+        if not campaign or campaign["status"] != "draft":
+            await query.edit_message_text("Черновик уже нельзя просмотреть.")
+            return
+        context.user_data["broadcast_campaign_id"] = int(campaign["id"])
+        context.user_data["broadcast_builder"] = True
+        context.user_data.pop("broadcast_step", None)
+        await _bc_show_preview(query.message, context.bot, campaign)
         return
     if action == "buttons" and len(parts) in {3, 4}:
         campaign = await _bc_get_campaign(int(parts[2]))
@@ -4493,12 +4685,16 @@ async def broadcast_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
             await query.edit_message_text(f"Достигнут лимит {BC_MAX_BUTTONS} inline-кнопок.")
             return
         context.user_data["broadcast_campaign_id"] = campaign_id
+        context.user_data["broadcast_builder"] = True
         context.user_data["broadcast_step"] = "button_text"
         context.user_data.pop("broadcast_button_index", None)
         context.user_data.pop("broadcast_button_draft", None)
         await query.edit_message_text(
             "Отправь название inline-кнопки (1–64 символа).",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("↩️ К кнопкам", callback_data=f"bc:button_cancel:{campaign_id}")]]),
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("↩️ К кнопкам", callback_data=f"bc:builder_button_abort:{campaign_id}")],
+                [InlineKeyboardButton("❌ Отменить создание", callback_data=f"bc:cancel:{campaign_id}")],
+            ]),
         )
         return
     if action == "button_manage" and len(parts) == 4:
@@ -4585,7 +4781,15 @@ async def broadcast_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
             "UPDATE broadcast_campaigns SET buttons_json = $2, updated_at = now() WHERE id = $1 AND status = 'draft'",
             (campaign_id, json.dumps(rows, ensure_ascii=False)),
         )
-        await _bc_show_buttons(query, await _bc_get_campaign(campaign_id))
+        campaign = await _bc_get_campaign(campaign_id)
+        context.user_data.pop("broadcast_step", None)
+        if context.user_data.get("broadcast_builder"):
+            await query.edit_message_text(
+                _bc_builder_prompt(campaign, "buttons", added_button=True),
+                reply_markup=_bc_builder_keyboard(campaign_id, "buttons", added_button=True),
+            )
+        else:
+            await _bc_show_buttons(query, campaign)
         return
     if action == "button_cancel" and len(parts) == 3:
         context.user_data.pop("broadcast_step", None)
@@ -4593,15 +4797,25 @@ async def broadcast_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         context.user_data.pop("broadcast_button_index", None)
         campaign = await _bc_get_campaign(int(parts[2]))
         if campaign:
-            await _bc_show_buttons(query, campaign)
+            if context.user_data.get("broadcast_builder"):
+                await query.edit_message_text(
+                    _bc_builder_prompt(campaign, "buttons"),
+                    reply_markup=_bc_builder_keyboard(int(campaign["id"]), "buttons"),
+                )
+            else:
+                await _bc_show_buttons(query, campaign)
         return
     if action == "button_back_title" and len(parts) == 3:
         campaign_id = int(parts[2])
         context.user_data["broadcast_campaign_id"] = campaign_id
+        context.user_data["broadcast_builder"] = True
         context.user_data["broadcast_step"] = "button_edit_text" if context.user_data.get("broadcast_button_index") is not None else "button_text"
         await query.edit_message_text(
             "Отправь название кнопки (1–64 символа).",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("↩️ К кнопкам", callback_data=f"bc:button_cancel:{campaign_id}")]]),
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("⬅️ Назад к кнопкам", callback_data=f"bc:builder_button_abort:{campaign_id}")],
+                [InlineKeyboardButton("❌ Отменить создание", callback_data=f"bc:cancel:{campaign_id}")],
+            ]),
         )
         return
     if action == "button_back_url" and len(parts) == 3:
@@ -4613,7 +4827,8 @@ async def broadcast_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
             "Отправь URL кнопки (http:// или https://).",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("⬅️ К названию", callback_data=f"bc:button_back_title:{campaign_id}")],
-                [InlineKeyboardButton("❌ Отменить", callback_data=f"bc:button_cancel:{campaign_id}")],
+                [InlineKeyboardButton("❌ Отменить добавление", callback_data=f"bc:builder_button_abort:{campaign_id}")],
+                [InlineKeyboardButton("❌ Отменить создание", callback_data=f"bc:cancel:{campaign_id}")],
             ]),
         )
         return
@@ -4623,18 +4838,11 @@ async def broadcast_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         if not campaign or campaign["status"] != "draft":
             await query.edit_message_text("Этот черновик нельзя просмотреть.")
             return
-        if not campaign["message_type"] or not (campaign["photo_file_id"] if campaign["message_type"] == "photo" else campaign["body"]):
+        if not _bc_has_content(campaign):
             await query.edit_message_text("Добавь текст или фото перед предпросмотром.")
             return
-        await _bc_render_preview(context.bot, query.message.chat_id, campaign)
-        await query.message.reply_text(
-            "Это предпросмотр рассылки. Ничего ещё не отправлено получателям.",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("🚀 Запустить рассылку", callback_data=f"bc:launch:{campaign_id}")],
-                [InlineKeyboardButton("✏️ Изменить", callback_data=f"bc:edit:{campaign_id}")],
-                [InlineKeyboardButton("❌ Отменить", callback_data=f"bc:cancel:{campaign_id}")],
-            ]),
-        )
+        context.user_data["broadcast_builder"] = True
+        await _bc_show_preview(query.message, context.bot, campaign)
         return
     if action == "launch" and len(parts) == 3:
         await _bc_start_campaign_confirm(query, int(parts[2]))
@@ -4704,6 +4912,11 @@ async def broadcast_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
             (campaign_id,),
         )
         campaign = await _bc_get_campaign(campaign_id)
+        context.user_data.pop("broadcast_step", None)
+        context.user_data.pop("broadcast_campaign_id", None)
+        context.user_data.pop("broadcast_button_draft", None)
+        context.user_data.pop("broadcast_button_index", None)
+        context.user_data.pop("broadcast_builder", None)
         if campaign:
             await _bc_show_detail(query, campaign)
         return
@@ -4788,8 +5001,48 @@ async def _bc_handle_text_input(update: Update, context: ContextTypes.DEFAULT_TY
         context.user_data.pop("broadcast_button_draft", None)
         context.user_data.pop("broadcast_button_index", None)
         return False
-    if step == "type":
-        await update.message.reply_text("Сначала выбери тип рассылки в сообщении выше: текст или фото.")
+    if step == "builder_photo":
+        await update.message.reply_text("Отправь фотографию или нажми Далее, чтобы пропустить этот шаг.")
+        return True
+    if step == "builder_edit_photo":
+        await update.message.reply_text("Отправь фотографию или нажми «Готово», чтобы оставить текущую.")
+        return True
+    if step == "builder_buttons":
+        await update.message.reply_text("Нажми «Добавить кнопку» или «Пропустить», чтобы продолжить.")
+        return True
+    if step == "builder_text":
+        if not value:
+            await update.message.reply_text("Отправь непустой текст или нажми Далее, чтобы пропустить этот шаг.")
+            return True
+        text_limit = BC_MAX_CAPTION if campaign["photo_file_id"] else BC_MAX_TEXT
+        if _bc_text_length(value) > text_limit:
+            await update.message.reply_text(f"Текст слишком длинный. Для текущего сообщения максимум {text_limit} символов.")
+            return True
+        await db_execute(
+            "UPDATE broadcast_campaigns SET body = $2, message_type = CASE WHEN photo_file_id IS NOT NULL THEN 'photo' ELSE 'text' END, updated_at = now() WHERE id = $1 AND status = 'draft'",
+            (int(campaign_id), value),
+        )
+        context.user_data["broadcast_step"] = "builder_buttons"
+        updated_campaign = await _bc_get_campaign(int(campaign_id))
+        await update.message.reply_text(
+            _bc_builder_prompt(updated_campaign, "buttons"),
+            reply_markup=_bc_builder_keyboard(int(campaign_id), "buttons"),
+        )
+        return True
+    if step == "builder_edit_text":
+        if not value:
+            await update.message.reply_text("Текст не должен быть пустым. Чтобы удалить его, нажми «Удалить текст».")
+            return True
+        text_limit = BC_MAX_CAPTION if campaign["photo_file_id"] else BC_MAX_TEXT
+        if _bc_text_length(value) > text_limit:
+            await update.message.reply_text(f"Текст слишком длинный. Максимум {text_limit} символов.")
+            return True
+        await db_execute(
+            "UPDATE broadcast_campaigns SET body = $2, message_type = CASE WHEN photo_file_id IS NOT NULL THEN 'photo' ELSE 'text' END, updated_at = now() WHERE id = $1 AND status = 'draft'",
+            (int(campaign_id), value),
+        )
+        context.user_data.pop("broadcast_step", None)
+        await _bc_show_preview(update.message, context.bot, await _bc_get_campaign(int(campaign_id)))
         return True
     if step == "content_text":
         if not value:
@@ -4812,11 +5065,14 @@ async def _bc_handle_text_input(update: Update, context: ContextTypes.DEFAULT_TY
             return True
         context.user_data["broadcast_button_draft"] = {"text": value}
         context.user_data["broadcast_step"] = "button_url" if step == "button_text" else "button_edit_url"
+        is_builder = bool(context.user_data.get("broadcast_builder"))
+        back_callback = f"bc:builder_button_abort:{campaign_id}" if is_builder else f"bc:button_cancel:{campaign_id}"
         await update.message.reply_text(
             "Теперь пришли URL кнопки (http:// или https://).\n/cancel отменит только это изменение.",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("⬅️ К названию", callback_data=f"bc:button_back_title:{campaign_id}")],
-                [InlineKeyboardButton("❌ Отменить", callback_data=f"bc:button_cancel:{campaign_id}")],
+                [InlineKeyboardButton("❌ Отменить добавление", callback_data=back_callback)],
+                *([[InlineKeyboardButton("❌ Отменить создание", callback_data=f"bc:cancel:{campaign_id}")]] if is_builder else []),
             ]),
         )
         return True
@@ -4828,13 +5084,15 @@ async def _bc_handle_text_input(update: Update, context: ContextTypes.DEFAULT_TY
         if step == "button_url":
             context.user_data["broadcast_button_draft"]["url"] = value
             context.user_data["broadcast_step"] = None
+            is_builder = bool(context.user_data.get("broadcast_builder"))
             await update.message.reply_text(
                 "В какой ряд добавить кнопку?",
                 reply_markup=InlineKeyboardMarkup([
                     [InlineKeyboardButton("➕ В текущий ряд", callback_data=f"bc:button_place:{campaign_id}:same")],
                     [InlineKeyboardButton("↘️ В новый ряд", callback_data=f"bc:button_place:{campaign_id}:new")],
                     [InlineKeyboardButton("⬅️ Изменить URL", callback_data=f"bc:button_back_url:{campaign_id}")],
-                    [InlineKeyboardButton("❌ Отменить", callback_data=f"bc:button_cancel:{campaign_id}")],
+                    [InlineKeyboardButton("❌ Отменить добавление", callback_data=f"bc:builder_button_abort:{campaign_id}" if is_builder else f"bc:button_cancel:{campaign_id}")],
+                    *([[InlineKeyboardButton("❌ Отменить создание", callback_data=f"bc:cancel:{campaign_id}")]] if is_builder else []),
                 ]),
             )
             return True
@@ -4873,9 +5131,7 @@ def _bc_fake_query_for_message(message):
 async def handle_admin_broadcast_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin_user(update) or not update.message or not context.user_data.get("broadcast_step"):
         return
-    if context.user_data.get("broadcast_step") != "content_photo":
-        await update.message.reply_text("Сейчас ожидается текст или URL, а не фотография.")
-        return
+    step = context.user_data.get("broadcast_step")
     campaign_id = context.user_data.get("broadcast_campaign_id")
     campaign = await _bc_get_campaign(int(campaign_id)) if campaign_id else None
     if not campaign or campaign["status"] != "draft":
@@ -4884,6 +5140,36 @@ async def handle_admin_broadcast_photo(update: Update, context: ContextTypes.DEF
         await update.message.reply_text("Черновик больше недоступен.")
         return
     photo = update.message.photo[-1]
+    if step in {"builder_photo", "builder_edit_photo"}:
+        if campaign["body"] and _bc_text_length(campaign["body"]) > BC_MAX_CAPTION:
+            await update.message.reply_text(
+                f"Сначала сократи текст до {BC_MAX_CAPTION} символов или удали его: с фотографией он станет подписью. Фото пока не изменено."
+            )
+            return
+        await db_execute(
+            "UPDATE broadcast_campaigns SET message_type = 'photo', photo_file_id = $2, updated_at = now() WHERE id = $1 AND status = 'draft'",
+            (int(campaign_id), photo.file_id),
+        )
+        updated_campaign = await _bc_get_campaign(int(campaign_id))
+        if step == "builder_photo":
+            context.user_data["broadcast_step"] = "builder_text"
+            await update.message.reply_text(
+                _bc_builder_prompt(updated_campaign, "text"),
+                reply_markup=_bc_builder_keyboard(int(campaign_id), "text"),
+            )
+        else:
+            context.user_data.pop("broadcast_step", None)
+            await _bc_show_preview(update.message, context.bot, updated_campaign)
+        return
+    if step != "content_photo":
+        if step == "builder_text":
+            prompt = "Сейчас шаг текста. Отправь текст или нажми Далее, чтобы пропустить."
+        elif step == "builder_buttons":
+            prompt = "Сейчас шаг inline-кнопок. Нажми «Добавить кнопку» или «Пропустить»."
+        else:
+            prompt = "Сейчас ожидается текст или URL, а не фотография."
+        await update.message.reply_text(prompt)
+        return
     caption = update.message.caption or ""
     if _bc_text_length(caption) > BC_MAX_CAPTION:
         await update.message.reply_text(f"Подпись слишком длинная. Максимум {BC_MAX_CAPTION} символов.")
