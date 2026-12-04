@@ -14,7 +14,6 @@ import asyncpg
 import tempfile
 import re
 import io
-from types import SimpleNamespace
 import fitz  # PyMuPDF
 from dataclasses import dataclass, field
 from collections import Counter
@@ -68,10 +67,13 @@ BTN_ADMIN_GRANT_30D = "♾️ Выдать безлимит на 30 дней"
 BTN_ADMIN_STATS = "📊 Статистика"
 BTN_ADMIN_BROADCAST = "📣 Рассылка"
 BTN_ADMIN_BACK = "🏠 В меню"
+BTN_USDT_MARKET = "💱 Покупка/продажа USDT"
+BTN_USDT_BUY = "🟢 Купить USDT"
+BTN_USDT_SELL = "🔴 Продать USDT"
+BTN_USDT_PLACE_AD = "📌 Разместить объявление"
 BTN_APPEAL_FREEZE = "🛡 Апелляция/заморозка (Bybit)"
 BTN_DESCRIBE_CASE = "📝 Описать кейс"
 BTN_MAIN_MENU = "🏠 Главное меню"
-WORK_VACANCIES_URL = "https://t.me/addlist/3g3fw9jqZh1jYTAy"
 
 MAX_PDF_SIZE_MB = 15
 INITIAL_RECEIPT_QUOTA = 3
@@ -181,57 +183,11 @@ def build_menu(is_admin: bool, mode: str) -> ReplyKeyboardMarkup:
         [KeyboardButton(cards_btn), KeyboardButton(receipts_btn)],
         [KeyboardButton("📚 Помощь"), KeyboardButton("📈 Курс Rapira")],
         [KeyboardButton(BTN_INVITE), KeyboardButton(BTN_ACCESS)],
+        [KeyboardButton(BTN_USDT_MARKET)],
     ]
     if is_admin:
         rows.append([KeyboardButton(BTN_ADMIN_PANEL)])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
-
-
-def build_main_menu_markup(is_admin: bool, mode: str) -> InlineKeyboardMarkup:
-    cards_btn = BTN_CARDS_ACTIVE if mode == MODE_CARDS else BTN_CARDS
-    receipts_btn = BTN_RECEIPTS_ACTIVE if mode == MODE_RECEIPTS else BTN_RECEIPTS
-
-    rows = [
-        [
-            InlineKeyboardButton(cards_btn, callback_data="main_menu:cards"),
-            InlineKeyboardButton(receipts_btn, callback_data="main_menu:receipts"),
-        ],
-        [
-            InlineKeyboardButton("📚 Помощь", callback_data="main_menu:help"),
-            InlineKeyboardButton("📈 Курс Rapira", callback_data="main_menu:rapira"),
-        ],
-        [
-            InlineKeyboardButton(BTN_INVITE, callback_data="main_menu:invite"),
-            InlineKeyboardButton(BTN_ACCESS, callback_data="main_menu:access"),
-        ],
-        [InlineKeyboardButton("💼 Работа и вакансии", url=WORK_VACANCIES_URL)],
-    ]
-    if is_admin:
-        rows.append([InlineKeyboardButton(BTN_ADMIN_PANEL, callback_data="main_menu:admin")])
-    return InlineKeyboardMarkup(rows)
-
-
-async def handle_main_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    if not query or not query.message:
-        return
-
-    await query.answer()
-    action_text = {
-        "cards": BTN_CARDS_ACTIVE if get_mode(context) == MODE_CARDS else BTN_CARDS,
-        "receipts": BTN_RECEIPTS_ACTIVE if get_mode(context) == MODE_RECEIPTS else BTN_RECEIPTS,
-        "help": "📚 Помощь",
-        "rapira": "📈 Курс Rapira",
-        "invite": BTN_INVITE,
-        "access": BTN_ACCESS,
-        "admin": BTN_ADMIN_PANEL,
-    }.get(query.data.partition(":")[2])
-    if not action_text:
-        return
-
-    message_proxy = SimpleNamespace(text=action_text, reply_text=query.message.reply_text)
-    update_proxy = SimpleNamespace(effective_user=query.from_user, message=message_proxy)
-    await handle_text(update_proxy, context)
 
 
 def build_admin_menu() -> ReplyKeyboardMarkup:
@@ -243,12 +199,47 @@ def build_admin_menu() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
 
+def build_usdt_menu() -> ReplyKeyboardMarkup:
+    rows = [
+        [KeyboardButton(BTN_USDT_BUY), KeyboardButton(BTN_USDT_SELL)],
+        [KeyboardButton(BTN_USDT_PLACE_AD)],
+        [KeyboardButton(BTN_MAIN_MENU)],
+    ]
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True)
+
+
 def build_appeal_freeze_menu() -> ReplyKeyboardMarkup:
     rows = [
         [KeyboardButton(BTN_DESCRIBE_CASE)],
         [KeyboardButton(BTN_MAIN_MENU)],
     ]
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
+
+
+def get_usdt_market_text() -> str:
+    return (
+        "💱 <b>Покупка/продажа USDT</b>\n\n"
+        "Здесь будут размещаться проверенные объявления по покупке и продаже USDT.\n"
+        "Выбери нужный раздел ниже."
+    )
+
+
+def get_usdt_empty_ads_text(direction: str) -> str:
+    return (
+        f"{direction}\n\n"
+        "Пока активных объявлений нет.\n\n"
+        f"Если хочешь разместить объявление, напиши {SUPPORT_USERNAME}."
+    )
+
+
+def get_usdt_place_ad_text() -> str:
+    return (
+        "📌 <b>Разместить объявление</b>\n\n"
+        "Можно разместить объявление в разделе покупки или продажи USDT.\n"
+        "Стоимость размещения — <b>10 USDT за 1 месяц</b>.\n\n"
+        "В объявлении можно указать ссылку, @username и короткое описание условий.\n"
+        f"Для размещения напиши: {SUPPORT_USERNAME}"
+    )
 
 
 def get_appeal_freeze_text() -> str:
@@ -3535,7 +3526,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Сейчас активен режим: <b>Проверка карт</b>.\n"
         "Отправь 6 цифр BIN или полный номер карты.",
         parse_mode="HTML",
-        reply_markup=build_main_menu_markup(is_admin_user(update), get_mode(context))
+        reply_markup=build_menu(is_admin_user(update), get_mode(context))
     )
 
 
@@ -3988,7 +3979,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop("submenu", None)
         await update.message.reply_text(
             "🏠 Главное меню.",
-            reply_markup=build_main_menu_markup(is_admin_user(update), mode)
+            reply_markup=build_menu(is_admin_user(update), mode)
         )
         return
 
@@ -4001,6 +3992,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             BTN_ADMIN_BACK,
             "📊 Статистика",
             "📣 Рассылка",
+            BTN_USDT_MARKET,
+            BTN_USDT_BUY,
+            BTN_USDT_SELL,
+            BTN_USDT_PLACE_AD,
             BTN_APPEAL_FREEZE,
             BTN_DESCRIBE_CASE,
             BTN_MAIN_MENU,
@@ -4017,7 +4012,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context.user_data.pop("awaiting_admin_unlimited_username", None)
             await update.message.reply_text(
                 "🏠 Возврат в главное меню.",
-                reply_markup=build_main_menu_markup(True, mode)
+                reply_markup=build_menu(True, mode)
             )
             return
 
@@ -4086,7 +4081,47 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop("submenu", None)
         await update.message.reply_text(
             "🏠 Главное меню.",
-            reply_markup=build_main_menu_markup(is_admin_user(update), mode)
+            reply_markup=build_menu(is_admin_user(update), mode)
+        )
+        return
+
+    if text_raw == BTN_USDT_MARKET:
+        context.user_data["submenu"] = "usdt_market"
+        fire_and_forget(asyncio.create_task(track_button_click_bg("usdt_menu_clicks")))
+        await update.message.reply_text(
+            get_usdt_market_text(),
+            parse_mode="HTML",
+            reply_markup=build_usdt_menu()
+        )
+        return
+
+    if text_raw == BTN_USDT_BUY:
+        context.user_data["submenu"] = "usdt_market"
+        fire_and_forget(asyncio.create_task(track_button_click_bg("usdt_buy_clicks")))
+        await update.message.reply_text(
+            get_usdt_empty_ads_text("🟢 <b>Купить USDT</b>"),
+            parse_mode="HTML",
+            reply_markup=build_usdt_menu()
+        )
+        return
+
+    if text_raw == BTN_USDT_SELL:
+        context.user_data["submenu"] = "usdt_market"
+        fire_and_forget(asyncio.create_task(track_button_click_bg("usdt_sell_clicks")))
+        await update.message.reply_text(
+            get_usdt_empty_ads_text("🔴 <b>Продать USDT</b>"),
+            parse_mode="HTML",
+            reply_markup=build_usdt_menu()
+        )
+        return
+
+    if text_raw == BTN_USDT_PLACE_AD:
+        context.user_data["submenu"] = "usdt_market"
+        fire_and_forget(asyncio.create_task(track_button_click_bg("usdt_ad_clicks")))
+        await update.message.reply_text(
+            get_usdt_place_ad_text(),
+            parse_mode="HTML",
+            reply_markup=build_usdt_menu()
         )
         return
 
@@ -4192,7 +4227,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop("awaiting_admin_unlimited_username", None)
         await update.message.reply_text(
             "🏠 Возврат в главное меню.",
-            reply_markup=build_main_menu_markup(True, mode)
+            reply_markup=build_menu(True, mode)
         )
         return
 
@@ -4293,7 +4328,6 @@ async def run_bot():
     application.add_handler(CommandHandler("grant_unlimited", grant_unlimited_cmd))
     application.add_handler(CommandHandler("user_access", user_access_cmd))
 
-    application.add_handler(CallbackQueryHandler(handle_main_menu_callback, pattern=r"^main_menu:"))
     application.add_handler(CallbackQueryHandler(flag_callback, pattern=r"^(flag:|flag_yes:|flag_no:)"))
     application.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
