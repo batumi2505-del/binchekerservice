@@ -14,6 +14,7 @@ import asyncpg
 import tempfile
 import re
 import io
+from types import SimpleNamespace
 import fitz  # PyMuPDF
 from dataclasses import dataclass, field
 from collections import Counter
@@ -113,10 +114,6 @@ SUPPORT_KB = InlineKeyboardMarkup([
     [InlineKeyboardButton("📝 Условия пользования", url=PRIVACY_URL)],
 ])
 
-WORK_VACANCIES_KB = InlineKeyboardMarkup([
-    [InlineKeyboardButton("💼 Работа и вакансии", url=WORK_VACANCIES_URL)],
-])
-
 # =========================
 # Глобальные переменные
 # =========================
@@ -190,12 +187,51 @@ def build_menu(is_admin: bool, mode: str) -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
 
-async def send_work_vacancies_link(message):
-    await message.reply_text(
-        "Вакансии и предложения о работе:",
-        reply_markup=WORK_VACANCIES_KB,
-        disable_web_page_preview=True,
-    )
+def build_main_menu_markup(is_admin: bool, mode: str) -> InlineKeyboardMarkup:
+    cards_btn = BTN_CARDS_ACTIVE if mode == MODE_CARDS else BTN_CARDS
+    receipts_btn = BTN_RECEIPTS_ACTIVE if mode == MODE_RECEIPTS else BTN_RECEIPTS
+
+    rows = [
+        [
+            InlineKeyboardButton(cards_btn, callback_data="main_menu:cards"),
+            InlineKeyboardButton(receipts_btn, callback_data="main_menu:receipts"),
+        ],
+        [
+            InlineKeyboardButton("📚 Помощь", callback_data="main_menu:help"),
+            InlineKeyboardButton("📈 Курс Rapira", callback_data="main_menu:rapira"),
+        ],
+        [
+            InlineKeyboardButton(BTN_INVITE, callback_data="main_menu:invite"),
+            InlineKeyboardButton(BTN_ACCESS, callback_data="main_menu:access"),
+        ],
+        [InlineKeyboardButton("💼 Работа и вакансии", url=WORK_VACANCIES_URL)],
+    ]
+    if is_admin:
+        rows.append([InlineKeyboardButton(BTN_ADMIN_PANEL, callback_data="main_menu:admin")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def handle_main_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query or not query.message:
+        return
+
+    await query.answer()
+    action_text = {
+        "cards": BTN_CARDS_ACTIVE if get_mode(context) == MODE_CARDS else BTN_CARDS,
+        "receipts": BTN_RECEIPTS_ACTIVE if get_mode(context) == MODE_RECEIPTS else BTN_RECEIPTS,
+        "help": "📚 Помощь",
+        "rapira": "📈 Курс Rapira",
+        "invite": BTN_INVITE,
+        "access": BTN_ACCESS,
+        "admin": BTN_ADMIN_PANEL,
+    }.get(query.data.partition(":")[2])
+    if not action_text:
+        return
+
+    message_proxy = SimpleNamespace(text=action_text, reply_text=query.message.reply_text)
+    update_proxy = SimpleNamespace(effective_user=query.from_user, message=message_proxy)
+    await handle_text(update_proxy, context)
 
 
 def build_admin_menu() -> ReplyKeyboardMarkup:
@@ -3499,9 +3535,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Сейчас активен режим: <b>Проверка карт</b>.\n"
         "Отправь 6 цифр BIN или полный номер карты.",
         parse_mode="HTML",
-        reply_markup=build_menu(is_admin_user(update), get_mode(context))
+        reply_markup=build_main_menu_markup(is_admin_user(update), get_mode(context))
     )
-    await send_work_vacancies_link(update.message)
 
 
 async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3728,7 +3763,6 @@ async def switch_mode(update: Update, context: ContextTypes.DEFAULT_TYPE, mode: 
             parse_mode="HTML",
             reply_markup=build_menu(is_admin_user(update), get_mode(context))
         )
-    await send_work_vacancies_link(update.message)
 
 
 async def handle_card_flow(update: Update, context: ContextTypes.DEFAULT_TYPE, text_raw: str):
@@ -3954,9 +3988,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop("submenu", None)
         await update.message.reply_text(
             "🏠 Главное меню.",
-            reply_markup=build_menu(is_admin_user(update), mode)
+            reply_markup=build_main_menu_markup(is_admin_user(update), mode)
         )
-        await send_work_vacancies_link(update.message)
         return
 
     if is_admin_user(update) and context.user_data.get("awaiting_broadcast"):
@@ -3984,7 +4017,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context.user_data.pop("awaiting_admin_unlimited_username", None)
             await update.message.reply_text(
                 "🏠 Возврат в главное меню.",
-                reply_markup=build_menu(True, mode)
+                reply_markup=build_main_menu_markup(True, mode)
             )
             return
 
@@ -4053,9 +4086,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop("submenu", None)
         await update.message.reply_text(
             "🏠 Главное меню.",
-            reply_markup=build_menu(is_admin_user(update), mode)
+            reply_markup=build_main_menu_markup(is_admin_user(update), mode)
         )
-        await send_work_vacancies_link(update.message)
         return
 
     if text_raw == BTN_APPEAL_FREEZE:
@@ -4160,7 +4192,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop("awaiting_admin_unlimited_username", None)
         await update.message.reply_text(
             "🏠 Возврат в главное меню.",
-            reply_markup=build_menu(True, mode)
+            reply_markup=build_main_menu_markup(True, mode)
         )
         return
 
@@ -4261,6 +4293,7 @@ async def run_bot():
     application.add_handler(CommandHandler("grant_unlimited", grant_unlimited_cmd))
     application.add_handler(CommandHandler("user_access", user_access_cmd))
 
+    application.add_handler(CallbackQueryHandler(handle_main_menu_callback, pattern=r"^main_menu:"))
     application.add_handler(CallbackQueryHandler(flag_callback, pattern=r"^(flag:|flag_yes:|flag_no:)"))
     application.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
