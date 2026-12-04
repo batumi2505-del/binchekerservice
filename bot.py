@@ -67,13 +67,11 @@ BTN_ADMIN_GRANT_30D = "♾️ Выдать безлимит на 30 дней"
 BTN_ADMIN_STATS = "📊 Статистика"
 BTN_ADMIN_BROADCAST = "📣 Рассылка"
 BTN_ADMIN_BACK = "🏠 В меню"
-BTN_USDT_MARKET = "💱 Покупка/продажа USDT"
-BTN_USDT_BUY = "🟢 Купить USDT"
-BTN_USDT_SELL = "🔴 Продать USDT"
-BTN_USDT_PLACE_AD = "📌 Разместить объявление"
 BTN_APPEAL_FREEZE = "🛡 Апелляция/заморозка (Bybit)"
 BTN_DESCRIBE_CASE = "📝 Описать кейс"
 BTN_MAIN_MENU = "🏠 Главное меню"
+BTN_WORK_VACANCIES = "💼 Работа"
+WORK_VACANCIES_URL = "https://t.me/addlist/3g3fw9jqZh1jYTAy"
 
 MAX_PDF_SIZE_MB = 15
 INITIAL_RECEIPT_QUOTA = 3
@@ -114,6 +112,10 @@ SUPPORT_KB = InlineKeyboardMarkup([
     [InlineKeyboardButton("💎 Новости и обновления", url=NEWS_CHANNEL_URL)],
     [InlineKeyboardButton("📗 F.A.Q", url=FAQ_URL)],
     [InlineKeyboardButton("📝 Условия пользования", url=PRIVACY_URL)],
+])
+
+WORK_VACANCIES_KB = InlineKeyboardMarkup([
+    [InlineKeyboardButton("📂 Открыть все 5 каналов", url=WORK_VACANCIES_URL)],
 ])
 
 # =========================
@@ -183,7 +185,7 @@ def build_menu(is_admin: bool, mode: str) -> ReplyKeyboardMarkup:
         [KeyboardButton(cards_btn), KeyboardButton(receipts_btn)],
         [KeyboardButton("📚 Помощь"), KeyboardButton("📈 Курс Rapira")],
         [KeyboardButton(BTN_INVITE), KeyboardButton(BTN_ACCESS)],
-        [KeyboardButton(BTN_USDT_MARKET)],
+        [KeyboardButton(BTN_WORK_VACANCIES)],
     ]
     if is_admin:
         rows.append([KeyboardButton(BTN_ADMIN_PANEL)])
@@ -199,47 +201,12 @@ def build_admin_menu() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
 
-def build_usdt_menu() -> ReplyKeyboardMarkup:
-    rows = [
-        [KeyboardButton(BTN_USDT_BUY), KeyboardButton(BTN_USDT_SELL)],
-        [KeyboardButton(BTN_USDT_PLACE_AD)],
-        [KeyboardButton(BTN_MAIN_MENU)],
-    ]
-    return ReplyKeyboardMarkup(rows, resize_keyboard=True)
-
-
 def build_appeal_freeze_menu() -> ReplyKeyboardMarkup:
     rows = [
         [KeyboardButton(BTN_DESCRIBE_CASE)],
         [KeyboardButton(BTN_MAIN_MENU)],
     ]
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
-
-
-def get_usdt_market_text() -> str:
-    return (
-        "💱 <b>Покупка/продажа USDT</b>\n\n"
-        "Здесь будут размещаться проверенные объявления по покупке и продаже USDT.\n"
-        "Выбери нужный раздел ниже."
-    )
-
-
-def get_usdt_empty_ads_text(direction: str) -> str:
-    return (
-        f"{direction}\n\n"
-        "Пока активных объявлений нет.\n\n"
-        f"Если хочешь разместить объявление, напиши {SUPPORT_USERNAME}."
-    )
-
-
-def get_usdt_place_ad_text() -> str:
-    return (
-        "📌 <b>Разместить объявление</b>\n\n"
-        "Можно разместить объявление в разделе покупки или продажи USDT.\n"
-        "Стоимость размещения — <b>10 USDT за 1 месяц</b>.\n\n"
-        "В объявлении можно указать ссылку, @username и короткое описание условий.\n"
-        f"Для размещения напиши: {SUPPORT_USERNAME}"
-    )
 
 
 def get_appeal_freeze_text() -> str:
@@ -3992,10 +3959,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             BTN_ADMIN_BACK,
             "📊 Статистика",
             "📣 Рассылка",
-            BTN_USDT_MARKET,
-            BTN_USDT_BUY,
-            BTN_USDT_SELL,
-            BTN_USDT_PLACE_AD,
             BTN_APPEAL_FREEZE,
             BTN_DESCRIBE_CASE,
             BTN_MAIN_MENU,
@@ -4085,43 +4048,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    if text_raw == BTN_USDT_MARKET:
-        context.user_data["submenu"] = "usdt_market"
-        fire_and_forget(asyncio.create_task(track_button_click_bg("usdt_menu_clicks")))
+    if text_raw == BTN_WORK_VACANCIES:
         await update.message.reply_text(
-            get_usdt_market_text(),
-            parse_mode="HTML",
-            reply_markup=build_usdt_menu()
-        )
-        return
-
-    if text_raw == BTN_USDT_BUY:
-        context.user_data["submenu"] = "usdt_market"
-        fire_and_forget(asyncio.create_task(track_button_click_bg("usdt_buy_clicks")))
-        await update.message.reply_text(
-            get_usdt_empty_ads_text("🟢 <b>Купить USDT</b>"),
-            parse_mode="HTML",
-            reply_markup=build_usdt_menu()
-        )
-        return
-
-    if text_raw == BTN_USDT_SELL:
-        context.user_data["submenu"] = "usdt_market"
-        fire_and_forget(asyncio.create_task(track_button_click_bg("usdt_sell_clicks")))
-        await update.message.reply_text(
-            get_usdt_empty_ads_text("🔴 <b>Продать USDT</b>"),
-            parse_mode="HTML",
-            reply_markup=build_usdt_menu()
-        )
-        return
-
-    if text_raw == BTN_USDT_PLACE_AD:
-        context.user_data["submenu"] = "usdt_market"
-        fire_and_forget(asyncio.create_task(track_button_click_bg("usdt_ad_clicks")))
-        await update.message.reply_text(
-            get_usdt_place_ad_text(),
-            parse_mode="HTML",
-            reply_markup=build_usdt_menu()
+            "Открой папку с вакансиями:",
+            reply_markup=WORK_VACANCIES_KB,
+            disable_web_page_preview=True,
         )
         return
 
