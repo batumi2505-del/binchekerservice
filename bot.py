@@ -4,6 +4,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import csv
+import json
 import aiohttp
 import asyncio
 import zipfile
@@ -14,6 +15,7 @@ import asyncpg
 import tempfile
 import re
 import io
+from urllib.parse import urlsplit
 import fitz  # PyMuPDF
 from dataclasses import dataclass, field
 from collections import Counter
@@ -28,7 +30,7 @@ from telegram import (
     InlineKeyboardMarkup,
     InlineKeyboardButton,
 )
-from telegram.error import NetworkError, TimedOut
+from telegram.error import NetworkError, TimedOut, RetryAfter, Forbidden, BadRequest
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -61,7 +63,7 @@ BTN_CARDS_ACTIVE = "✅ Проверка карт"
 BTN_RECEIPTS = "🧾 Проверка чеков"
 BTN_RECEIPTS_ACTIVE = "✅ Проверка чеков"
 BTN_INVITE = "👥 Пригласить"
-BTN_ACCESS = "⭐ Доступ"
+BTN_UPSCALE = "📈 Проп-трейдинг"
 BTN_ADMIN_PANEL = "🛠 Админка"
 BTN_ADMIN_GRANT_30D = "♾️ Выдать безлимит на 30 дней"
 BTN_ADMIN_STATS = "📊 Статистика"
@@ -72,6 +74,7 @@ BTN_DESCRIBE_CASE = "📝 Описать кейс"
 BTN_MAIN_MENU = "🏠 Главное меню"
 BTN_WORK_VACANCIES = "💼 Работа"
 WORK_VACANCIES_URL = "https://t.me/addlist/3g3fw9jqZh1jYTAy"
+UPSCALE_URL = "https://t.me/UpscaleTradeBot/?startapp=eyJyZWZDb2RlIjoiVDdaTVYifQ"
 
 MAX_PDF_SIZE_MB = 15
 INITIAL_RECEIPT_QUOTA = 3
@@ -116,6 +119,10 @@ SUPPORT_KB = InlineKeyboardMarkup([
 
 WORK_VACANCIES_KB = InlineKeyboardMarkup([
     [InlineKeyboardButton("📂 Открыть все 5 каналов", url=WORK_VACANCIES_URL)],
+])
+
+UPSCALE_KB = InlineKeyboardMarkup([
+    [InlineKeyboardButton("🚀 Перейти в Upscale", url=UPSCALE_URL)],
 ])
 
 # =========================
@@ -184,8 +191,9 @@ def build_menu(is_admin: bool, mode: str) -> ReplyKeyboardMarkup:
     rows = [
         [KeyboardButton(cards_btn), KeyboardButton(receipts_btn)],
         [KeyboardButton("📚 Помощь"), KeyboardButton("📈 Курс Rapira")],
-        [KeyboardButton(BTN_INVITE), KeyboardButton(BTN_ACCESS)],
+        [KeyboardButton(BTN_INVITE)],
         [KeyboardButton(BTN_WORK_VACANCIES)],
+        [KeyboardButton(BTN_UPSCALE)],
     ]
     if is_admin:
         rows.append([KeyboardButton(BTN_ADMIN_PANEL)])
@@ -294,6 +302,7 @@ async def _db_connect():
             DATABASE_URL,
             min_size=2,
             max_size=10,
+            statement_cache_size=0,
             command_timeout=5,
         )
 
@@ -372,6 +381,44 @@ async def _db_init_schema():
                 rewarded_at     TEXT NULL,
                 reward_amount   INTEGER DEFAULT 10 NOT NULL
             );
+        """)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS broadcast_campaigns (
+                id                  BIGSERIAL PRIMARY KEY,
+                created_by          BIGINT NOT NULL,
+                status              TEXT NOT NULL DEFAULT 'draft'
+                                    CHECK (status IN ('draft','pending','running','paused','completed','cancelled','failed')),
+                message_type        TEXT,
+                body                TEXT,
+                photo_file_id       TEXT,
+                buttons_json        TEXT NOT NULL DEFAULT '[]',
+                recipients_snapshotted BOOLEAN NOT NULL DEFAULT FALSE,
+                total_recipients    INTEGER NOT NULL DEFAULT 0,
+                sent_count          INTEGER NOT NULL DEFAULT 0,
+                error_count         INTEGER NOT NULL DEFAULT 0,
+                last_error          TEXT,
+                created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+                updated_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+                started_at          TIMESTAMPTZ,
+                finished_at         TIMESTAMPTZ
+            );
+        """)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS broadcast_recipients (
+                campaign_id BIGINT NOT NULL REFERENCES broadcast_campaigns(id) ON DELETE CASCADE,
+                user_id     BIGINT NOT NULL,
+                status      TEXT NOT NULL DEFAULT 'pending'
+                            CHECK (status IN ('pending','sending','sent','failed','unknown')),
+                attempts    INTEGER NOT NULL DEFAULT 0,
+                last_error  TEXT,
+                updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+                sent_at     TIMESTAMPTZ,
+                PRIMARY KEY (campaign_id, user_id)
+            );
+        """)
+        await conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_broadcast_recipients_campaign_status
+            ON broadcast_recipients (campaign_id, status, user_id);
         """)
 
 
@@ -693,13 +740,6 @@ def build_receipt_access_lines(access_status: dict) -> list[str]:
         "проверил карту или чек"
     )
     return lines
-
-
-def build_unlimited_offer_lines() -> list[str]:
-    return [
-        f"♾️ Безлимит на {UNLIMITED_PLAN_DAYS} дней — {UNLIMITED_PRICE_USDT} USDT",
-        f"Для активации: {SUPPORT_USERNAME}",
-    ]
 
 
 async def build_receipt_access_text(user_id: int, bot) -> str:
@@ -3610,59 +3650,1250 @@ async def user_access_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+BC_MAX_TEXT = 4096
+BC_MAX_CAPTION = 1024
+BC_MAX_BUTTONS = 100
+BC_MAX_BUTTONS_PER_ROW = 8
+BC_MAX_RETRIES = 5
+BC_SEND_INTERVAL = 0.05
+_bc_send_lock = asyncio.Lock()
+_bc_last_send_at = 0.0
+
+
+def _bc_keyboard(button_rows: list[list[dict]] | None) -> InlineKeyboardMarkup | None:
+    if not button_rows:
+        return None
+    if sum(len(row) for row in button_rows) > BC_MAX_BUTTONS or any(len(row) > BC_MAX_BUTTONS_PER_ROW for row in button_rows):
+        raise ValueError("Broadcast inline keyboard exceeds Telegram button limits")
+    rows = [
+        [InlineKeyboardButton(str(button["text"]), url=str(button["url"])) for button in row]
+        for row in button_rows if row
+    ]
+    return InlineKeyboardMarkup(rows) if rows else None
+
+
+def _bc_buttons(campaign) -> list[list[dict]]:
+    raw = campaign["buttons_json"] or "[]"
+    try:
+        buttons = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, json.JSONDecodeError):
+        return []
+    return buttons if isinstance(buttons, list) else []
+
+
+def _bc_status_label(status: str) -> str:
+    return {
+        "draft": "черновик",
+        "pending": "ожидает подтверждения",
+        "running": "выполняется",
+        "paused": "остановлена",
+        "completed": "завершена",
+        "cancelled": "отменена",
+        "failed": "ошибка",
+    }.get(status, status)
+
+
+def _bc_campaign_status_label(campaign) -> str:
+    if campaign["status"] == "pending" and campaign["started_at"]:
+        return "ожидает запуска/возобновления"
+    return _bc_status_label(campaign["status"])
+
+
+def _bc_date(value) -> str:
+    if not value:
+        return "—"
+    return value.astimezone(TZ).strftime("%d.%m.%Y %H:%M")
+
+
+def _bc_summary(campaign) -> str:
+    total = int(campaign["total_recipients"] or 0)
+    sent = int(campaign["sent_count"] or 0)
+    errors = int(campaign["error_count"] or 0)
+    remaining = max(total - sent - errors, 0)
+    progress = int((sent + errors) * 100 / total) if total else (100 if campaign["status"] == "completed" else 0)
+    return (
+        f"📣 Рассылка #{campaign['id']}\n"
+        f"Статус: {_bc_campaign_status_label(campaign)}\n"
+        f"Создана: {_bc_date(campaign['created_at'])}\n"
+        f"Получателей: {total}\n"
+        f"Успешно: {sent}\n"
+        f"Ошибок/неизвестно: {errors}\n"
+        f"Осталось: {remaining}\n"
+        f"Прогресс: {progress}%"
+    )
+
+
+def _bc_manager_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("➕ Создать рассылку", callback_data="bc:create")],
+        [InlineKeyboardButton("⚙️ Активные рассылки", callback_data="bc:list:active:0")],
+        [InlineKeyboardButton("🗂 История", callback_data="bc:list:history:0")],
+        [InlineKeyboardButton("📝 Черновики", callback_data="bc:list:drafts:0")],
+    ])
+
+
 async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin_user(update) or not update.message:
         return
-    context.user_data["awaiting_broadcast"] = True
+    context.user_data.pop("awaiting_broadcast", None)
+    context.user_data.pop("broadcast_step", None)
+    context.user_data.pop("broadcast_button_draft", None)
+    context.user_data.pop("broadcast_button_index", None)
     await update.message.reply_text(
-        "📣 Пришли текстовое сообщение, которое нужно разослать всем пользователям.\n"
-        "Отмена: /cancel",
-        reply_markup=build_menu(True, get_mode(context))
+        "📣 Управление рассылками. Выбери действие:",
+        reply_markup=_bc_manager_keyboard(),
     )
 
 
 async def cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin_user(update) or not update.message:
         return
+    was_broadcast_input = bool(context.user_data.get("broadcast_step"))
     context.user_data.pop("awaiting_broadcast", None)
+    context.user_data.pop("broadcast_campaign_id", None)
+    context.user_data.pop("broadcast_step", None)
+    context.user_data.pop("broadcast_button_draft", None)
+    context.user_data.pop("broadcast_button_index", None)
     context.user_data.pop("awaiting_admin_unlimited_username", None)
-    await update.message.reply_text(
-        "✅ Отменено.",
-        reply_markup=build_menu(True, get_mode(context))
+    if was_broadcast_input:
+        await update.message.reply_text(
+            "✅ Текущий ввод отменён. Черновик сохранён в разделе рассылок.",
+            reply_markup=_bc_manager_keyboard(),
+        )
+    else:
+        await update.message.reply_text(
+            "✅ Отменено.",
+            reply_markup=build_menu(True, get_mode(context)),
+        )
+
+
+async def _bc_get_campaign(campaign_id: int):
+    return await db_fetchone("SELECT * FROM broadcast_campaigns WHERE id = $1", (campaign_id,))
+
+
+async def _bc_render_preview(bot, chat_id: int, campaign):
+    markup = _bc_keyboard(_bc_buttons(campaign))
+    if campaign["message_type"] == "photo":
+        await bot.send_photo(
+            chat_id=chat_id,
+            photo=campaign["photo_file_id"],
+            caption=campaign["body"] or None,
+            reply_markup=markup,
+        )
+    else:
+        await bot.send_message(
+            chat_id=chat_id,
+            text=campaign["body"] or "",
+            reply_markup=markup,
+            parse_mode=None,
+            disable_web_page_preview=True,
+        )
+
+
+def _bc_editor_keyboard(campaign_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("✏️ Изменить содержимое", callback_data=f"bc:content:{campaign_id}")],
+        [InlineKeyboardButton("🔘 Настроить inline-кнопки", callback_data=f"bc:buttons:{campaign_id}")],
+        [InlineKeyboardButton("👁 Предпросмотр", callback_data=f"bc:preview:{campaign_id}")],
+        [InlineKeyboardButton("🗑 Удалить черновик", callback_data=f"bc:delete_draft:{campaign_id}")],
+        [InlineKeyboardButton("↩️ К рассылкам", callback_data="bc:menu")],
+    ])
+
+
+async def _bc_show_editor(message, campaign):
+    body = campaign["body"] or "(пусто)"
+    if len(body) > 500:
+        body = body[:497] + "…"
+    kind = "фото" if campaign["message_type"] == "photo" else "текст"
+    buttons_count = sum(len(row) for row in _bc_buttons(campaign))
+    await message.reply_text(
+        f"Черновик рассылки #{campaign['id']}\n"
+        f"Тип: {kind}\n"
+        f"Содержимое: {body}\n"
+        f"Inline-кнопок: {buttons_count}\n\n"
+        "Продолжи настройку:",
+        reply_markup=_bc_editor_keyboard(int(campaign["id"])),
     )
 
 
-async def do_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    rows = await db_fetchall("SELECT user_id FROM users")
-    user_ids = [int(r["user_id"]) for r in rows]
+async def _bc_send_editor(query, campaign):
+    body = campaign["body"] or "(пусто)"
+    if len(body) > 500:
+        body = body[:497] + "…"
+    kind = "фото" if campaign["message_type"] == "photo" else "текст"
+    buttons_count = sum(len(row) for row in _bc_buttons(campaign))
+    await query.edit_message_text(
+        f"Черновик рассылки #{campaign['id']}\n"
+        f"Тип: {kind}\n"
+        f"Содержимое: {body}\n"
+        f"Inline-кнопок: {buttons_count}\n\n"
+        "Продолжи настройку:",
+        reply_markup=_bc_editor_keyboard(int(campaign["id"])),
+    )
 
-    sent = 0
-    failed = 0
 
-    admin_chat_id = update.effective_chat.id
-    src_chat_id = update.effective_chat.id
-    src_msg_id = update.message.message_id
+def _bc_buttons_keyboard(campaign_id: int, button_rows: list[list[dict]], page: int = 0) -> InlineKeyboardMarkup:
+    rows = []
+    flat = [button for row in button_rows for button in row]
+    page_size = 10
+    total_pages = max((len(flat) + page_size - 1) // page_size, 1)
+    page = max(0, min(page, total_pages - 1))
+    start = page * page_size
+    for index, button in enumerate(flat[start:start + page_size], start=start):
+        label = str(button.get("text", ""))[:48]
+        rows.append([InlineKeyboardButton(f"{index + 1}. {label}", callback_data=f"bc:button_manage:{campaign_id}:{index}")])
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("⬅️", callback_data=f"bc:buttons:{campaign_id}:{page - 1}"))
+    if page + 1 < total_pages:
+        nav.append(InlineKeyboardButton("➡️", callback_data=f"bc:buttons:{campaign_id}:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([InlineKeyboardButton("➕ Добавить кнопку", callback_data=f"bc:button_add:{campaign_id}")])
+    rows.append([InlineKeyboardButton("↩️ К черновику", callback_data=f"bc:edit:{campaign_id}")])
+    return InlineKeyboardMarkup(rows)
 
-    await update.message.reply_text(f"🚀 Старт рассылки. Получателей: {len(user_ids)}")
 
-    for uid in user_ids:
-        try:
-            await context.bot.copy_message(
-                chat_id=uid,
-                from_chat_id=src_chat_id,
-                message_id=src_msg_id
+async def _bc_show_buttons(query, campaign, page: int = 0):
+    buttons = _bc_buttons(campaign)
+    total = sum(len(row) for row in buttons)
+    lines = ["Inline-кнопки рассылки:"]
+    index = 1
+    for row_num, row in enumerate(buttons, start=1):
+        for button in row:
+            if len(lines) < 18:
+                url = str(button.get("url", ""))
+                lines.append(f"{index}. Ряд {row_num}: {button.get('text')} → {url[:80]}")
+            index += 1
+    if total == 0:
+        lines.append("Пока кнопок нет.")
+    await query.edit_message_text(
+        "\n".join(lines),
+        reply_markup=_bc_buttons_keyboard(int(campaign["id"]), buttons, page),
+        disable_web_page_preview=True,
+    )
+
+
+async def _bc_mark_recipient(campaign_id: int, user_id: int, status: str, reason: str | None = None):
+    await _db_connect()
+    assert _db_pool is not None
+    async with _db_pool.acquire() as conn:
+        async with conn.transaction():
+            result = await conn.fetchrow(
+                """
+                UPDATE broadcast_recipients
+                SET status = $3, last_error = $4, updated_at = now(),
+                    sent_at = CASE WHEN $3 = 'sent' THEN now() ELSE sent_at END
+                WHERE campaign_id = $1 AND user_id = $2 AND status = 'sending'
+                RETURNING status
+                """,
+                campaign_id, user_id, status, reason,
             )
-            sent += 1
-        except Exception:
-            failed += 1
+            if result:
+                if status == "sent":
+                    await conn.execute(
+                        "UPDATE broadcast_campaigns SET sent_count = sent_count + 1, updated_at = now() WHERE id = $1",
+                        campaign_id,
+                    )
+                elif status in {"failed", "unknown"}:
+                    await conn.execute(
+                        "UPDATE broadcast_campaigns SET error_count = error_count + 1, updated_at = now() WHERE id = $1",
+                        campaign_id,
+                    )
 
-        if (sent + failed) % 25 == 0:
-            await asyncio.sleep(1)
 
-    await context.bot.send_message(
-        chat_id=admin_chat_id,
-        text=f"✅ Рассылка завершена.\nОтправлено: {sent}\nОшибок: {failed}"
+async def _bc_send_one(bot, campaign, user_id: int):
+    markup = _bc_keyboard(_bc_buttons(campaign))
+    if campaign["message_type"] == "photo":
+        return await bot.send_photo(
+            chat_id=user_id,
+            photo=campaign["photo_file_id"],
+            caption=campaign["body"] or None,
+            reply_markup=markup,
+        )
+    return await bot.send_message(
+        chat_id=user_id,
+        text=campaign["body"] or "",
+        reply_markup=markup,
+        parse_mode=None,
+        disable_web_page_preview=True,
     )
+
+
+def _bc_is_safe_connect_failure(exc: Exception) -> bool:
+    cause = exc.__cause__
+    safe_names = {
+        "ConnectError", "ConnectTimeout", "ConnectTimeoutError",
+        "ClientConnectorError", "ClientConnectorDNSError",
+        "NewConnectionError", "NameResolutionError",
+    }
+    while cause is not None:
+        if type(cause).__name__ in safe_names:
+            return True
+        cause = cause.__cause__
+    return False
+
+
+async def _bc_throttled_send(bot, campaign, user_id: int):
+    global _bc_last_send_at
+    async with _bc_send_lock:
+        now = asyncio.get_running_loop().time()
+        delay = BC_SEND_INTERVAL - (now - _bc_last_send_at)
+        if delay > 0:
+            await asyncio.sleep(delay)
+        try:
+            return await _bc_send_one(bot, campaign, user_id)
+        finally:
+            _bc_last_send_at = asyncio.get_running_loop().time()
+
+
+async def _bc_wait_before_retry(campaign_id: int, user_id: int, delay: float) -> bool:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(delay, 0.1)
+    while True:
+        row = await db_fetchone("SELECT status FROM broadcast_campaigns WHERE id = $1", (campaign_id,))
+        if not row or row["status"] != "running":
+            await _bc_mark_recipient(campaign_id, user_id, "pending", "retry_not_sent")
+            return False
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return True
+        await asyncio.sleep(min(1.0, remaining))
+
+
+async def _bc_process_recipient(bot, campaign, user_id: int):
+    for attempt in range(BC_MAX_RETRIES):
+        try:
+            await _bc_throttled_send(bot, campaign, user_id)
+            await _bc_mark_recipient(int(campaign["id"]), user_id, "sent")
+            return
+        except RetryAfter as exc:
+            delay = exc.retry_after.total_seconds() if isinstance(exc.retry_after, timedelta) else float(exc.retry_after)
+            if attempt + 1 >= BC_MAX_RETRIES:
+                await _bc_mark_recipient(int(campaign["id"]), user_id, "failed", "retry_after_limit")
+                return
+            if not await _bc_wait_before_retry(int(campaign["id"]), user_id, max(delay, 0.1) + 0.1):
+                return
+        except Forbidden:
+            await _bc_mark_recipient(int(campaign["id"]), user_id, "failed", "forbidden")
+            return
+        except BadRequest as exc:
+            await _bc_mark_recipient(int(campaign["id"]), user_id, "failed", type(exc).__name__)
+            return
+        except (TimedOut, NetworkError) as exc:
+            if not isinstance(exc, TimedOut) and _bc_is_safe_connect_failure(exc) and attempt + 1 < BC_MAX_RETRIES:
+                if not await _bc_wait_before_retry(int(campaign["id"]), user_id, min(2 ** attempt, 8)):
+                    return
+                continue
+            # The server may have accepted the send before the connection failed.
+            # Mark it unknown and never retry automatically to avoid duplicate messages.
+            await _bc_mark_recipient(int(campaign["id"]), user_id, "unknown", type(exc).__name__)
+            return
+        except Exception as exc:
+            await _bc_mark_recipient(int(campaign["id"]), user_id, "failed", type(exc).__name__)
+            logger.error("Broadcast %s delivery failed for recipient (%s)", campaign["id"], type(exc).__name__)
+            return
+
+
+async def _bc_reconcile_interrupted(conn, campaign_id: int, campaign_status: str):
+    async with conn.transaction():
+        unknown_count = await conn.fetchval(
+            """
+            WITH changed AS (
+                UPDATE broadcast_recipients
+                SET status = 'unknown', last_error = 'delivery_interrupted', updated_at = now()
+                WHERE campaign_id = $1 AND status = 'sending'
+                RETURNING 1
+            ) SELECT COUNT(*) FROM changed
+            """,
+            campaign_id,
+        )
+        await conn.execute(
+            """
+            UPDATE broadcast_campaigns
+            SET status = CASE WHEN status IN ('running','pending') THEN $2 ELSE status END,
+                error_count = error_count + $3,
+                updated_at = now()
+            WHERE id = $1
+            """,
+            campaign_id, campaign_status, int(unknown_count or 0),
+        )
+
+
+def _bc_lock_key(campaign_id: int) -> int:
+    return (0x42494E43 << 32) | int(campaign_id)
+
+
+async def _bc_worker(application: Application, campaign_id: int):
+    runner_lock = application.bot_data.setdefault("broadcast_runner_lock", asyncio.Lock())
+    async with runner_lock:
+        await _bc_worker_with_lock(application, campaign_id)
+
+
+async def _bc_worker_with_lock(application: Application, campaign_id: int):
+    await _db_connect()
+    assert _db_pool is not None
+    conn = await _db_pool.acquire()
+    lock_key = _bc_lock_key(campaign_id)
+    global_send_lock_key = _bc_lock_key(0)
+    locked = False
+    global_send_locked = False
+    try:
+        for _ in range(20):
+            locked = bool(await conn.fetchval("SELECT pg_try_advisory_lock($1::bigint)", lock_key))
+            if locked:
+                break
+            current_status = await conn.fetchval("SELECT status FROM broadcast_campaigns WHERE id = $1", campaign_id)
+            if current_status not in {"pending", "running"}:
+                return
+            await asyncio.sleep(0.5)
+        if not locked:
+            return
+        campaign = await conn.fetchrow("SELECT * FROM broadcast_campaigns WHERE id = $1", campaign_id)
+        if not campaign or campaign["status"] not in {"pending", "running"} or not campaign["started_at"]:
+            return
+        await conn.execute(
+            "UPDATE broadcast_campaigns SET status = 'running', started_at = COALESCE(started_at, now()), updated_at = now() WHERE id = $1 AND status IN ('pending','running')",
+            campaign_id,
+        )
+
+        while not global_send_locked:
+            current_status = await conn.fetchval("SELECT status FROM broadcast_campaigns WHERE id = $1", campaign_id)
+            if current_status != "running":
+                return
+            global_send_locked = bool(await conn.fetchval("SELECT pg_try_advisory_lock($1::bigint)", global_send_lock_key))
+            if not global_send_locked:
+                await asyncio.sleep(0.5)
+
+        while True:
+            current_status = await conn.fetchval("SELECT status FROM broadcast_campaigns WHERE id = $1", campaign_id)
+            if current_status != "running":
+                return
+            recipient = await conn.fetchrow(
+                """
+                WITH next_user AS (
+                    SELECT r.user_id
+                    FROM broadcast_recipients r
+                    JOIN broadcast_campaigns c ON c.id = r.campaign_id
+                    WHERE r.campaign_id = $1 AND r.status = 'pending' AND c.status = 'running'
+                    ORDER BY r.user_id
+                    LIMIT 1
+                    FOR UPDATE OF r SKIP LOCKED
+                )
+                UPDATE broadcast_recipients r
+                SET status = 'sending', attempts = attempts + 1, updated_at = now()
+                FROM next_user n
+                WHERE r.campaign_id = $1 AND r.user_id = n.user_id
+                RETURNING r.user_id
+                """,
+                campaign_id,
+            )
+            if not recipient:
+                remaining = await conn.fetchval(
+                    "SELECT COUNT(*) FROM broadcast_recipients WHERE campaign_id = $1 AND status IN ('pending','sending')",
+                    campaign_id,
+                )
+                if not remaining:
+                    await conn.execute(
+                        "UPDATE broadcast_campaigns SET status = 'completed', finished_at = now(), updated_at = now() WHERE id = $1 AND status = 'running'",
+                        campaign_id,
+                    )
+                return
+
+            await _bc_process_recipient(application.bot, campaign, int(recipient["user_id"]))
+            await asyncio.sleep(BC_SEND_INTERVAL)
+    except asyncio.CancelledError:
+        try:
+            await _bc_reconcile_interrupted(conn, campaign_id, "paused")
+        except Exception as exc:
+            logger.error("Broadcast %s could not reconcile cancellation (%s)", campaign_id, type(exc).__name__)
+        raise
+    except Exception as exc:
+        try:
+            async with conn.transaction():
+                unknown_count = await conn.fetchval(
+                    """
+                    WITH changed AS (
+                        UPDATE broadcast_recipients
+                        SET status = 'unknown', last_error = 'worker_failed_during_delivery', updated_at = now()
+                        WHERE campaign_id = $1 AND status = 'sending'
+                        RETURNING 1
+                    ) SELECT COUNT(*) FROM changed
+                    """,
+                    campaign_id,
+                )
+                await conn.execute(
+                    "UPDATE broadcast_campaigns SET status = 'failed', last_error = $2, error_count = error_count + $3, finished_at = now(), updated_at = now() WHERE id = $1 AND status IN ('running','pending')",
+                    campaign_id, type(exc).__name__, int(unknown_count or 0),
+                )
+        except Exception:
+            pass
+        logger.error("Broadcast %s worker stopped (%s)", campaign_id, type(exc).__name__)
+    finally:
+        if global_send_locked:
+            try:
+                await conn.execute("SELECT pg_advisory_unlock($1::bigint)", global_send_lock_key)
+            except Exception:
+                pass
+        if locked:
+            try:
+                await conn.execute("SELECT pg_advisory_unlock($1::bigint)", lock_key)
+            except Exception:
+                pass
+        await _db_pool.release(conn)
+
+
+async def _bc_schedule_worker(application: Application, campaign_id: int):
+    tasks = application.bot_data.setdefault("broadcast_tasks", {})
+    task = tasks.get(campaign_id)
+    if task and not task.done():
+        return
+    task = asyncio.create_task(_bc_worker(application, campaign_id))
+    tasks[campaign_id] = task
+
+    def _finished(completed_task):
+        if tasks.get(campaign_id) is completed_task:
+            tasks.pop(campaign_id, None)
+        try:
+            completed_task.result()
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            logger.error("Broadcast %s task failed (%s)", campaign_id, type(exc).__name__)
+        if not completed_task.cancelled():
+            asyncio.create_task(_bc_reschedule_if_active(application, campaign_id))
+
+    task.add_done_callback(_finished)
+
+
+async def _bc_reschedule_if_active(application: Application, campaign_id: int):
+    try:
+        await asyncio.sleep(0)
+        status = await db_fetchone("SELECT status, started_at FROM broadcast_campaigns WHERE id = $1", (campaign_id,))
+        if status and (status["status"] == "running" or (status["status"] == "pending" and status["started_at"])):
+            await _bc_schedule_worker(application, campaign_id)
+    except Exception as exc:
+        logger.error("Broadcast %s follow-up check failed (%s)", campaign_id, type(exc).__name__)
+
+
+async def recover_broadcasts_on_startup():
+    rows = await db_fetchall(
+        """
+        SELECT DISTINCT c.id
+        FROM broadcast_campaigns c
+        LEFT JOIN broadcast_recipients r ON r.campaign_id = c.id
+        WHERE r.status = 'sending' OR c.status = 'running'
+        """
+    )
+    await _db_connect()
+    assert _db_pool is not None
+    for row in rows:
+        campaign_id = int(row["id"])
+        conn = await _db_pool.acquire()
+        lock_key = _bc_lock_key(campaign_id)
+        try:
+            locked = bool(await conn.fetchval("SELECT pg_try_advisory_lock($1::bigint)", lock_key))
+            if not locked:
+                continue
+            async with conn.transaction():
+                status = await conn.fetchval("SELECT status FROM broadcast_campaigns WHERE id = $1 FOR UPDATE", campaign_id)
+                if status == "running":
+                    await conn.execute("UPDATE broadcast_campaigns SET status = 'paused', updated_at = now() WHERE id = $1", campaign_id)
+                unknown_count = await conn.fetchval(
+                    """
+                    WITH changed AS (
+                        UPDATE broadcast_recipients
+                        SET status = 'unknown', last_error = 'process_restart_during_delivery', updated_at = now()
+                        WHERE campaign_id = $1 AND status = 'sending'
+                        RETURNING 1
+                    ) SELECT COUNT(*) FROM changed
+                    """, campaign_id,
+                )
+                if unknown_count:
+                    await conn.execute("UPDATE broadcast_campaigns SET error_count = error_count + $2 WHERE id = $1", campaign_id, int(unknown_count))
+        finally:
+            try:
+                await conn.execute("SELECT pg_advisory_unlock($1::bigint)", lock_key)
+            except Exception:
+                pass
+            await _db_pool.release(conn)
+
+
+async def _bc_stop_local_workers(application: Application):
+    tasks = application.bot_data.get("broadcast_tasks", {})
+    campaign_ids = [campaign_id for campaign_id, task in tasks.items() if not task.done()]
+    if campaign_ids:
+        await db_execute(
+            "UPDATE broadcast_campaigns SET status = 'paused', updated_at = now() WHERE id = ANY($1::bigint[]) AND status = 'running'",
+            (campaign_ids,),
+        )
+        try:
+            await asyncio.wait_for(asyncio.gather(*[tasks[cid] for cid in campaign_ids], return_exceptions=True), timeout=20)
+        except asyncio.TimeoutError:
+            for campaign_id in campaign_ids:
+                task = tasks.get(campaign_id)
+                if task and not task.done():
+                    task.cancel()
+            await asyncio.gather(*[tasks[cid] for cid in campaign_ids if cid in tasks], return_exceptions=True)
+
+
+def _bc_list_keyboard(kind: str, campaigns: list, page: int, total_pages: int) -> InlineKeyboardMarkup:
+    rows = []
+    for campaign in campaigns:
+        sent = int(campaign["sent_count"] or 0)
+        total = int(campaign["total_recipients"] or 0)
+        title = f"#{campaign['id']} · {_bc_campaign_status_label(campaign)} · {sent}/{total}"
+        rows.append([InlineKeyboardButton(title[:60], callback_data=f"bc:show:{campaign['id']}")])
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("⬅️", callback_data=f"bc:list:{kind}:{page - 1}"))
+    if page + 1 < total_pages:
+        nav.append(InlineKeyboardButton("➡️", callback_data=f"bc:list:{kind}:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([InlineKeyboardButton("↩️ К меню рассылок", callback_data="bc:menu")])
+    return InlineKeyboardMarkup(rows)
+
+
+def _bc_detail_keyboard(campaign) -> InlineKeyboardMarkup:
+    cid = int(campaign["id"])
+    status = campaign["status"]
+    rows = []
+    if status == "draft":
+        rows.extend([
+            [InlineKeyboardButton("✏️ Продолжить редактирование", callback_data=f"bc:edit:{cid}")],
+            [InlineKeyboardButton("🗑 Удалить черновик", callback_data=f"bc:delete_draft:{cid}")],
+        ])
+    elif status == "pending":
+        if campaign["started_at"]:
+            rows.extend([
+                [InlineKeyboardButton("▶️ Продолжить запуск", callback_data=f"bc:continue_pending:{cid}")],
+                [InlineKeyboardButton("❌ Отменить окончательно", callback_data=f"bc:cancel:{cid}")],
+                [InlineKeyboardButton("📊 Обновить статистику", callback_data=f"bc:stats:{cid}")],
+            ])
+        else:
+            rows.extend([
+                [InlineKeyboardButton("✅ Подтвердить запуск", callback_data=f"bc:launch_confirm:{cid}")],
+                [InlineKeyboardButton("✏️ Вернуться к редактированию", callback_data=f"bc:launch_back:{cid}")],
+                [InlineKeyboardButton("❌ Отменить окончательно", callback_data=f"bc:cancel:{cid}")],
+            ])
+    elif status == "running":
+        rows.extend([
+            [InlineKeyboardButton("⏸ Остановить", callback_data=f"bc:pause:{cid}")],
+            [InlineKeyboardButton("❌ Отменить окончательно", callback_data=f"bc:cancel:{cid}")],
+            [InlineKeyboardButton("📊 Обновить статистику", callback_data=f"bc:stats:{cid}")],
+        ])
+    elif status == "paused":
+        rows.extend([
+            [InlineKeyboardButton("▶️ Продолжить", callback_data=f"bc:resume:{cid}")],
+            [InlineKeyboardButton("❌ Отменить окончательно", callback_data=f"bc:cancel:{cid}")],
+            [InlineKeyboardButton("📊 Обновить статистику", callback_data=f"bc:stats:{cid}")],
+        ])
+    else:
+        rows.append([InlineKeyboardButton("📊 Статистика", callback_data=f"bc:stats:{cid}")])
+        rows.append([InlineKeyboardButton("🗑 Удалить из списка", callback_data=f"bc:delete_confirm:{cid}")])
+    rows.append([InlineKeyboardButton("↩️ Назад", callback_data="bc:list:active:0" if status in {"running", "paused", "pending"} else "bc:list:history:0")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def _bc_show_detail(query, campaign):
+    await query.edit_message_text(
+        _bc_summary(campaign),
+        reply_markup=_bc_detail_keyboard(campaign),
+    )
+
+
+async def _bc_edit_campaign(query, campaign_id: int, context: ContextTypes.DEFAULT_TYPE):
+    campaign = await _bc_get_campaign(campaign_id)
+    if not campaign or campaign["status"] != "draft":
+        await query.edit_message_text("Черновик уже нельзя редактировать.")
+        return
+    context.user_data["broadcast_campaign_id"] = campaign_id
+    context.user_data.pop("broadcast_step", None)
+    await _bc_send_editor(query, campaign)
+
+
+async def _bc_start_campaign_confirm(query, campaign_id: int):
+    await _db_connect()
+    assert _db_pool is not None
+    async with _db_pool.acquire() as conn:
+        async with conn.transaction():
+            campaign = await conn.fetchrow(
+                "SELECT * FROM broadcast_campaigns WHERE id = $1 FOR UPDATE",
+                campaign_id,
+            )
+            if not campaign or campaign["status"] not in {"draft", "pending"}:
+                await query.edit_message_text("Эта рассылка уже изменила статус.")
+                return
+            if campaign["status"] == "pending" and campaign["started_at"]:
+                await query.edit_message_text("Эта рассылка уже подтверждена и ожидает запуска.")
+                return
+            if not campaign["message_type"] or not (campaign["photo_file_id"] if campaign["message_type"] == "photo" else campaign["body"]):
+                await query.edit_message_text("Сначала добавь содержимое рассылки.")
+                return
+            if not campaign["recipients_snapshotted"]:
+                await conn.execute(
+                    "INSERT INTO broadcast_recipients (campaign_id, user_id) SELECT $1, user_id FROM users ON CONFLICT DO NOTHING",
+                    campaign_id,
+                )
+                count = await conn.fetchval(
+                    "SELECT COUNT(*) FROM broadcast_recipients WHERE campaign_id = $1",
+                    campaign_id,
+                )
+                await conn.execute(
+                    "UPDATE broadcast_campaigns SET status = 'pending', recipients_snapshotted = TRUE, total_recipients = $2, updated_at = now() WHERE id = $1",
+                    campaign_id, int(count),
+                )
+            else:
+                count = int(campaign["total_recipients"] or 0)
+                await conn.execute(
+                    "UPDATE broadcast_campaigns SET status = 'pending', updated_at = now() WHERE id = $1",
+                    campaign_id,
+                )
+    await query.edit_message_text(
+        f"Рассылка #{campaign_id} готова к запуску.\nПолучателей: {int(count)}\n\nПодтверди запуск:",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ Подтвердить запуск", callback_data=f"bc:launch_confirm:{campaign_id}")],
+            [InlineKeyboardButton("✏️ Изменить", callback_data=f"bc:launch_back:{campaign_id}")],
+            [InlineKeyboardButton("❌ Отменить окончательно", callback_data=f"bc:cancel:{campaign_id}")],
+        ]),
+    )
+
+
+async def _bc_list_campaigns(query, kind: str, page: int):
+    page_size = 10
+    if kind == "active":
+        condition = "status IN ('running','paused','pending')"
+    elif kind == "drafts":
+        condition = "status = 'draft'"
+    else:
+        condition = "status IN ('completed','cancelled','failed')"
+    total = int(await db_fetchone(f"SELECT COUNT(*) AS n FROM broadcast_campaigns WHERE {condition}")["n"])
+    total_pages = max((total + page_size - 1) // page_size, 1)
+    page = max(0, min(page, total_pages - 1))
+    campaigns = await db_fetchall(
+        f"SELECT * FROM broadcast_campaigns WHERE {condition} ORDER BY created_at DESC LIMIT $1 OFFSET $2",
+        (page_size, page * page_size),
+    )
+    title = {"active": "Активные рассылки", "drafts": "Черновики", "history": "История рассылок"}.get(kind, "Рассылки")
+    body = f"{title} · страница {page + 1}/{total_pages}"
+    if not campaigns:
+        body += "\nПока нет записей."
+    await query.edit_message_text(body, reply_markup=_bc_list_keyboard(kind, campaigns, page, total_pages))
+
+
+async def _bc_delete_campaign(campaign_id: int):
+    await _db_connect()
+    assert _db_pool is not None
+    async with _db_pool.acquire() as conn:
+        async with conn.transaction():
+            row = await conn.fetchrow(
+                "SELECT status FROM broadcast_campaigns WHERE id = $1 FOR UPDATE",
+                campaign_id,
+            )
+            if not row or row["status"] in {"running", "paused", "pending"}:
+                return False
+            await conn.execute("DELETE FROM broadcast_campaigns WHERE id = $1", campaign_id)
+    return True
+
+
+async def broadcast_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query:
+        return
+    if not is_admin_user(update):
+        await query.answer("Недостаточно прав", show_alert=True)
+        return
+    await query.answer()
+    parts = (query.data or "").split(":")
+    if len(parts) < 2:
+        return
+    action = parts[1]
+
+    if action == "menu":
+        context.user_data.pop("broadcast_step", None)
+        context.user_data.pop("broadcast_button_draft", None)
+        context.user_data.pop("broadcast_button_index", None)
+        await query.edit_message_text("📣 Управление рассылками:", reply_markup=_bc_manager_keyboard())
+        return
+    if action == "create":
+        row = await db_fetchone(
+            "INSERT INTO broadcast_campaigns (created_by, status) VALUES ($1, 'draft') RETURNING id",
+            (query.from_user.id,),
+        )
+        campaign_id = int(row["id"])
+        context.user_data.pop("broadcast_button_draft", None)
+        context.user_data.pop("broadcast_button_index", None)
+        context.user_data["broadcast_campaign_id"] = campaign_id
+        context.user_data["broadcast_step"] = "type"
+        await query.edit_message_text(
+            f"Создаём черновик рассылки #{campaign_id}. Выбери тип:",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("📝 Обычный текст", callback_data=f"bc:type:text:{campaign_id}")],
+                [InlineKeyboardButton("📷 Фото", callback_data=f"bc:type:photo:{campaign_id}")],
+                [InlineKeyboardButton("❌ Отменить", callback_data=f"bc:cancel:{campaign_id}")],
+            ]),
+        )
+        return
+    if action == "list" and len(parts) == 4:
+        await _bc_list_campaigns(query, parts[2], int(parts[3]))
+        return
+    if action == "show" and len(parts) == 3:
+        campaign = await _bc_get_campaign(int(parts[2]))
+        if campaign:
+            await _bc_show_detail(query, campaign)
+        return
+    if action == "type" and len(parts) == 4:
+        campaign_id = int(parts[3])
+        message_type = parts[2]
+        if message_type not in {"text", "photo"}:
+            return
+        await db_execute(
+            "UPDATE broadcast_campaigns SET message_type = $2, body = NULL, photo_file_id = NULL, updated_at = now() WHERE id = $1 AND status = 'draft'",
+            (campaign_id, message_type),
+        )
+        context.user_data["broadcast_campaign_id"] = campaign_id
+        context.user_data["broadcast_step"] = "content_text" if message_type == "text" else "content_photo"
+        limit = BC_MAX_TEXT if message_type == "text" else BC_MAX_CAPTION
+        prompt = "Отправь текст рассылки" if message_type == "text" else "Отправь фотографию. Подпись необязательна"
+        await query.edit_message_text(
+            f"{prompt}. Максимум {limit} символов для текста/подписи.\n/cancel — выйти, сохранив черновик.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("↩️ К черновику", callback_data=f"bc:edit:{campaign_id}")]]),
+        )
+        return
+    if action == "content" and len(parts) == 3:
+        campaign = await _bc_get_campaign(int(parts[2]))
+        if not campaign or campaign["status"] != "draft":
+            await query.edit_message_text("Черновик уже нельзя редактировать.")
+            return
+        context.user_data["broadcast_campaign_id"] = int(campaign["id"])
+        context.user_data["broadcast_step"] = "content_text" if campaign["message_type"] == "text" else "content_photo"
+        prompt = "Пришли новый текст" if campaign["message_type"] == "text" else "Пришли новое фото с подписью или без неё"
+        await query.edit_message_text(
+            f"{prompt}. Предыдущие данные сохранятся, пока не отправишь замену.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("↩️ К черновику", callback_data=f"bc:edit:{campaign['id']}")]]),
+        )
+        return
+    if action == "edit" and len(parts) == 3:
+        await _bc_edit_campaign(query, int(parts[2]), context)
+        return
+    if action == "buttons" and len(parts) in {3, 4}:
+        campaign = await _bc_get_campaign(int(parts[2]))
+        if campaign and campaign["status"] == "draft":
+            await _bc_show_buttons(query, campaign, int(parts[3]) if len(parts) == 4 else 0)
+        return
+    if action == "button_add" and len(parts) == 3:
+        campaign_id = int(parts[2])
+        campaign = await _bc_get_campaign(campaign_id)
+        count = sum(len(row) for row in _bc_buttons(campaign)) if campaign else 0
+        if not campaign or campaign["status"] != "draft":
+            await query.edit_message_text("Черновик уже нельзя редактировать.")
+            return
+        if count >= BC_MAX_BUTTONS:
+            await query.edit_message_text(f"Достигнут лимит {BC_MAX_BUTTONS} inline-кнопок.")
+            return
+        context.user_data["broadcast_campaign_id"] = campaign_id
+        context.user_data["broadcast_step"] = "button_text"
+        context.user_data.pop("broadcast_button_index", None)
+        context.user_data.pop("broadcast_button_draft", None)
+        await query.edit_message_text(
+            "Отправь название inline-кнопки (1–64 символа).",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("↩️ К кнопкам", callback_data=f"bc:button_cancel:{campaign_id}")]]),
+        )
+        return
+    if action == "button_manage" and len(parts) == 4:
+        campaign_id, button_index = int(parts[2]), int(parts[3])
+        campaign = await _bc_get_campaign(campaign_id)
+        buttons = _bc_buttons(campaign) if campaign else []
+        flat = [button for row in buttons for button in row]
+        if not campaign or campaign["status"] != "draft" or button_index >= len(flat):
+            await query.edit_message_text("Кнопка не найдена.")
+            return
+        page = button_index // 10
+        await query.edit_message_text(
+            f"Кнопка {button_index + 1}: {flat[button_index]['text']}\n{flat[button_index]['url']}",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("✏️ Изменить", callback_data=f"bc:button_edit:{campaign_id}:{button_index}")],
+                [InlineKeyboardButton("🗑 Удалить", callback_data=f"bc:button_delete:{campaign_id}:{button_index}:{page}")],
+                [InlineKeyboardButton("↩️ Назад", callback_data=f"bc:buttons:{campaign_id}:{page}")],
+            ]),
+            disable_web_page_preview=True,
+        )
+        return
+    if action == "button_edit" and len(parts) == 4:
+        campaign_id, button_index = int(parts[2]), int(parts[3])
+        campaign = await _bc_get_campaign(campaign_id)
+        buttons = _bc_buttons(campaign) if campaign else []
+        flat = [button for row in buttons for button in row]
+        if not campaign or campaign["status"] != "draft" or button_index >= len(flat):
+            await query.edit_message_text("Кнопка не найдена.")
+            return
+        context.user_data["broadcast_campaign_id"] = campaign_id
+        context.user_data["broadcast_button_index"] = button_index
+        context.user_data["broadcast_step"] = "button_edit_text"
+        context.user_data.pop("broadcast_button_draft", None)
+        await query.edit_message_text(
+            f"Текущее название: {flat[button_index]['text']}\nОтправь новое название (1–64 символа).",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("↩️ К кнопкам", callback_data=f"bc:button_cancel:{campaign_id}")]]),
+        )
+        return
+    if action == "button_delete" and len(parts) == 5:
+        await query.edit_message_text(
+            "Удалить эту кнопку?",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("🗑 Да, удалить", callback_data=f"bc:button_delete_yes:{parts[2]}:{parts[3]}:{parts[4]}")],
+                [InlineKeyboardButton("↩️ Нет", callback_data=f"bc:buttons:{parts[2]}:{parts[4]}")],
+            ]),
+        )
+        return
+    if action == "button_delete_yes" and len(parts) == 5:
+        campaign_id, button_index, page = int(parts[2]), int(parts[3]), int(parts[4])
+        campaign = await _bc_get_campaign(campaign_id)
+        buttons = _bc_buttons(campaign) if campaign else []
+        position = _bc_flat_position(buttons, button_index)
+        if campaign and campaign["status"] == "draft" and position:
+            row_index, button_index_in_row, _ = position
+            del buttons[row_index][button_index_in_row]
+            if not buttons[row_index]:
+                del buttons[row_index]
+            await db_execute(
+                "UPDATE broadcast_campaigns SET buttons_json = $2, updated_at = now() WHERE id = $1 AND status = 'draft'",
+                (campaign_id, json.dumps(buttons, ensure_ascii=False)),
+            )
+            campaign = await _bc_get_campaign(campaign_id)
+            await _bc_show_buttons(query, campaign, page)
+        return
+    if action == "button_place" and len(parts) == 4:
+        campaign_id, place = int(parts[2]), parts[3]
+        campaign = await _bc_get_campaign(campaign_id)
+        if not campaign or campaign["status"] != "draft":
+            await query.edit_message_text("Черновик уже нельзя редактировать.")
+            return
+        rows = _bc_buttons(campaign)
+        new_button = context.user_data.pop("broadcast_button_draft", None)
+        if not new_button:
+            return
+        count = sum(len(row) for row in rows)
+        if count >= BC_MAX_BUTTONS:
+            await query.edit_message_text(f"Достигнут лимит {BC_MAX_BUTTONS} inline-кнопок.")
+            return
+        if place == "same" and rows and len(rows[-1]) < BC_MAX_BUTTONS_PER_ROW:
+            rows[-1].append(new_button)
+        else:
+            rows.append([new_button])
+        await db_execute(
+            "UPDATE broadcast_campaigns SET buttons_json = $2, updated_at = now() WHERE id = $1 AND status = 'draft'",
+            (campaign_id, json.dumps(rows, ensure_ascii=False)),
+        )
+        await _bc_show_buttons(query, await _bc_get_campaign(campaign_id))
+        return
+    if action == "button_cancel" and len(parts) == 3:
+        context.user_data.pop("broadcast_step", None)
+        context.user_data.pop("broadcast_button_draft", None)
+        context.user_data.pop("broadcast_button_index", None)
+        campaign = await _bc_get_campaign(int(parts[2]))
+        if campaign:
+            await _bc_show_buttons(query, campaign)
+        return
+    if action == "button_back_title" and len(parts) == 3:
+        campaign_id = int(parts[2])
+        context.user_data["broadcast_campaign_id"] = campaign_id
+        context.user_data["broadcast_step"] = "button_edit_text" if context.user_data.get("broadcast_button_index") is not None else "button_text"
+        await query.edit_message_text(
+            "Отправь название кнопки (1–64 символа).",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("↩️ К кнопкам", callback_data=f"bc:button_cancel:{campaign_id}")]]),
+        )
+        return
+    if action == "button_back_url" and len(parts) == 3:
+        campaign_id = int(parts[2])
+        context.user_data["broadcast_campaign_id"] = campaign_id
+        is_edit = context.user_data.get("broadcast_button_index") is not None
+        context.user_data["broadcast_step"] = "button_edit_url" if is_edit else "button_url"
+        await query.edit_message_text(
+            "Отправь URL кнопки (http:// или https://).",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("⬅️ К названию", callback_data=f"bc:button_back_title:{campaign_id}")],
+                [InlineKeyboardButton("❌ Отменить", callback_data=f"bc:button_cancel:{campaign_id}")],
+            ]),
+        )
+        return
+    if action == "preview" and len(parts) == 3:
+        campaign_id = int(parts[2])
+        campaign = await _bc_get_campaign(campaign_id)
+        if not campaign or campaign["status"] != "draft":
+            await query.edit_message_text("Этот черновик нельзя просмотреть.")
+            return
+        if not campaign["message_type"] or not (campaign["photo_file_id"] if campaign["message_type"] == "photo" else campaign["body"]):
+            await query.edit_message_text("Добавь текст или фото перед предпросмотром.")
+            return
+        await _bc_render_preview(context.bot, query.message.chat_id, campaign)
+        await query.message.reply_text(
+            "Это предпросмотр рассылки. Ничего ещё не отправлено получателям.",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("🚀 Запустить рассылку", callback_data=f"bc:launch:{campaign_id}")],
+                [InlineKeyboardButton("✏️ Изменить", callback_data=f"bc:edit:{campaign_id}")],
+                [InlineKeyboardButton("❌ Отменить", callback_data=f"bc:cancel:{campaign_id}")],
+            ]),
+        )
+        return
+    if action == "launch" and len(parts) == 3:
+        await _bc_start_campaign_confirm(query, int(parts[2]))
+        return
+    if action == "launch_back" and len(parts) == 3:
+        campaign_id = int(parts[2])
+        await _db_connect()
+        assert _db_pool is not None
+        async with _db_pool.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow("SELECT status, started_at FROM broadcast_campaigns WHERE id = $1 FOR UPDATE", campaign_id)
+                if row and row["status"] == "pending" and not row["started_at"]:
+                    await conn.execute("DELETE FROM broadcast_recipients WHERE campaign_id = $1", campaign_id)
+                    await conn.execute(
+                        "UPDATE broadcast_campaigns SET status = 'draft', recipients_snapshotted = FALSE, total_recipients = 0, started_at = NULL, updated_at = now() WHERE id = $1",
+                        campaign_id,
+                    )
+        await _bc_edit_campaign(query, campaign_id, context)
+        return
+    if action == "launch_confirm" and len(parts) == 3:
+        campaign_id = int(parts[2])
+        changed = await db_fetchone(
+            "UPDATE broadcast_campaigns SET started_at = now(), updated_at = now() WHERE id = $1 AND status = 'pending' AND started_at IS NULL RETURNING id",
+            (campaign_id,),
+        )
+        if not changed:
+            await query.edit_message_text("Запуск уже подтверждён или отменён.")
+            return
+        await query.edit_message_text(f"🚀 Рассылка #{campaign_id} принята к запуску.\nПрогресс можно смотреть в разделе активных рассылок.")
+        await _bc_schedule_worker(context.application, campaign_id)
+        return
+    if action == "continue_pending" and len(parts) == 3:
+        campaign_id = int(parts[2])
+        changed = await db_fetchone(
+            "UPDATE broadcast_campaigns SET updated_at = now() WHERE id = $1 AND status = 'pending' AND started_at IS NOT NULL RETURNING id",
+            (campaign_id,),
+        )
+        if not changed:
+            await query.edit_message_text("Рассылка уже изменила статус.")
+            return
+        await query.edit_message_text(f"▶️ Рассылка #{campaign_id} продолжена.")
+        await _bc_schedule_worker(context.application, campaign_id)
+        return
+    if action == "pause" and len(parts) == 3:
+        campaign_id = int(parts[2])
+        await db_execute("UPDATE broadcast_campaigns SET status = 'paused', updated_at = now() WHERE id = $1 AND status = 'running'", (campaign_id,))
+        campaign = await _bc_get_campaign(campaign_id)
+        if campaign:
+            await _bc_show_detail(query, campaign)
+        return
+    if action == "resume" and len(parts) == 3:
+        campaign_id = int(parts[2])
+        changed = await db_fetchone(
+            "UPDATE broadcast_campaigns SET status = 'pending', updated_at = now() WHERE id = $1 AND status = 'paused' RETURNING id",
+            (campaign_id,),
+        )
+        if not changed:
+            await query.edit_message_text("Рассылка уже изменила статус.")
+            return
+        await query.edit_message_text(f"▶️ Рассылка #{campaign_id} продолжена.")
+        await _bc_schedule_worker(context.application, campaign_id)
+        return
+    if action == "cancel" and len(parts) == 3:
+        campaign_id = int(parts[2])
+        await db_execute(
+            "UPDATE broadcast_campaigns SET status = 'cancelled', finished_at = now(), updated_at = now() WHERE id = $1 AND status IN ('draft','pending','running','paused')",
+            (campaign_id,),
+        )
+        campaign = await _bc_get_campaign(campaign_id)
+        if campaign:
+            await _bc_show_detail(query, campaign)
+        return
+    if action == "stats" and len(parts) == 3:
+        campaign = await _bc_get_campaign(int(parts[2]))
+        if campaign:
+            await _bc_show_detail(query, campaign)
+        return
+    if action == "delete_draft" and len(parts) == 3:
+        campaign_id = int(parts[2])
+        deleted = await _bc_delete_campaign(campaign_id)
+        await query.edit_message_text(
+            "Черновик удалён." if deleted else "Черновик уже недоступен.",
+            reply_markup=_bc_manager_keyboard(),
+        )
+        return
+    if action == "delete_confirm" and len(parts) == 3:
+        campaign_id = int(parts[2])
+        await query.edit_message_text(
+            f"Удалить рассылку #{campaign_id} и её внутренние данные? Сообщения пользователей останутся без изменений.",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("🗑 Да, удалить", callback_data=f"bc:delete:{campaign_id}")],
+                [InlineKeyboardButton("↩️ Назад", callback_data=f"bc:show:{campaign_id}")],
+            ]),
+        )
+        return
+    if action == "delete" and len(parts) == 3:
+        deleted = await _bc_delete_campaign(int(parts[2]))
+        await query.edit_message_text(
+            "Запись рассылки удалена." if deleted else "Активную рассылку сначала нужно остановить или отменить.",
+            reply_markup=_bc_manager_keyboard(),
+        )
+
+
+def _bc_valid_url(value: str) -> bool:
+    if len(value) > 2048 or any(ch.isspace() for ch in value):
+        return False
+    try:
+        parsed = urlsplit(value)
+        return parsed.scheme in {"http", "https"} and bool(parsed.hostname)
+    except ValueError:
+        return False
+
+
+def _bc_text_length(value: str) -> int:
+    return len(value.encode("utf-16-le")) // 2
+
+
+def _bc_flat_position(rows: list[list[dict]], index: int):
+    current = 0
+    for row_index, row in enumerate(rows):
+        for button_index, button in enumerate(row):
+            if current == index:
+                return row_index, button_index, button
+            current += 1
+    return None
+
+
+async def _bc_handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    step = context.user_data.get("broadcast_step")
+    if not is_admin_user(update) or not update.message or not step:
+        return False
+    campaign_id = context.user_data.get("broadcast_campaign_id")
+    campaign = await _bc_get_campaign(int(campaign_id)) if campaign_id else None
+    if not campaign or campaign["status"] != "draft":
+        context.user_data.pop("broadcast_step", None)
+        context.user_data.pop("broadcast_campaign_id", None)
+        await update.message.reply_text("Черновик больше недоступен. Открой раздел рассылок заново.")
+        return True
+
+    value = (update.message.text or "").strip()
+    admin_navigation = {
+        BTN_ADMIN_PANEL,
+        BTN_ADMIN_GRANT_30D,
+        BTN_ADMIN_STATS,
+        BTN_ADMIN_BROADCAST,
+        BTN_ADMIN_BACK,
+        BTN_MAIN_MENU,
+    }
+    if value in admin_navigation:
+        context.user_data.pop("broadcast_step", None)
+        context.user_data.pop("broadcast_button_draft", None)
+        context.user_data.pop("broadcast_button_index", None)
+        return False
+    if step == "type":
+        await update.message.reply_text("Сначала выбери тип рассылки в сообщении выше: текст или фото.")
+        return True
+    if step == "content_text":
+        if not value:
+            await update.message.reply_text("Текст не должен быть пустым. Пришли текст до 4096 символов.")
+            return True
+        if _bc_text_length(value) > BC_MAX_TEXT:
+            await update.message.reply_text(f"Текст слишком длинный. Максимум {BC_MAX_TEXT} символов.")
+            return True
+        await db_execute(
+            "UPDATE broadcast_campaigns SET message_type = 'text', body = $2, photo_file_id = NULL, updated_at = now() WHERE id = $1 AND status = 'draft'",
+            (int(campaign_id), value),
+        )
+        context.user_data.pop("broadcast_step", None)
+        await _bc_show_editor(update.message, await _bc_get_campaign(int(campaign_id)))
+        return True
+
+    if step in {"button_text", "button_edit_text"}:
+        if not value or _bc_text_length(value) > 64:
+            await update.message.reply_text("Название кнопки должно содержать от 1 до 64 символов.")
+            return True
+        context.user_data["broadcast_button_draft"] = {"text": value}
+        context.user_data["broadcast_step"] = "button_url" if step == "button_text" else "button_edit_url"
+        await update.message.reply_text(
+            "Теперь пришли URL кнопки (http:// или https://).\n/cancel отменит только это изменение.",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("⬅️ К названию", callback_data=f"bc:button_back_title:{campaign_id}")],
+                [InlineKeyboardButton("❌ Отменить", callback_data=f"bc:button_cancel:{campaign_id}")],
+            ]),
+        )
+        return True
+
+    if step in {"button_url", "button_edit_url"}:
+        if not _bc_valid_url(value):
+            await update.message.reply_text("Нужна корректная ссылка, начинающаяся с http:// или https:// (до 2048 символов).")
+            return True
+        if step == "button_url":
+            context.user_data["broadcast_button_draft"]["url"] = value
+            context.user_data["broadcast_step"] = None
+            await update.message.reply_text(
+                "В какой ряд добавить кнопку?",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("➕ В текущий ряд", callback_data=f"bc:button_place:{campaign_id}:same")],
+                    [InlineKeyboardButton("↘️ В новый ряд", callback_data=f"bc:button_place:{campaign_id}:new")],
+                    [InlineKeyboardButton("⬅️ Изменить URL", callback_data=f"bc:button_back_url:{campaign_id}")],
+                    [InlineKeyboardButton("❌ Отменить", callback_data=f"bc:button_cancel:{campaign_id}")],
+                ]),
+            )
+            return True
+
+        button_index = context.user_data.get("broadcast_button_index")
+        rows = _bc_buttons(campaign)
+        position = _bc_flat_position(rows, int(button_index)) if button_index is not None else None
+        draft = context.user_data.get("broadcast_button_draft") or {}
+        if not position:
+            await update.message.reply_text("Кнопка больше не найдена в черновике.")
+            context.user_data.pop("broadcast_step", None)
+            return True
+        row_index, button_index_in_row, old_button = position
+        rows[row_index][button_index_in_row] = {"text": draft.get("text", old_button["text"]), "url": value}
+        await db_execute(
+            "UPDATE broadcast_campaigns SET buttons_json = $2, updated_at = now() WHERE id = $1 AND status = 'draft'",
+            (int(campaign_id), json.dumps(rows, ensure_ascii=False)),
+        )
+        context.user_data.pop("broadcast_step", None)
+        context.user_data.pop("broadcast_button_index", None)
+        context.user_data.pop("broadcast_button_draft", None)
+        await _bc_show_buttons(_bc_fake_query_for_message(update.message), await _bc_get_campaign(int(campaign_id)), int(button_index) // 10)
+        return True
+
+    return False
+
+
+def _bc_fake_query_for_message(message):
+    class _QueryProxy:
+        async def edit_message_text(self, text, **kwargs):
+            await message.reply_text(text, **kwargs)
+
+    return _QueryProxy()
+
+
+async def handle_admin_broadcast_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin_user(update) or not update.message or not context.user_data.get("broadcast_step"):
+        return
+    if context.user_data.get("broadcast_step") != "content_photo":
+        await update.message.reply_text("Сейчас ожидается текст или URL, а не фотография.")
+        return
+    campaign_id = context.user_data.get("broadcast_campaign_id")
+    campaign = await _bc_get_campaign(int(campaign_id)) if campaign_id else None
+    if not campaign or campaign["status"] != "draft":
+        context.user_data.pop("broadcast_step", None)
+        context.user_data.pop("broadcast_campaign_id", None)
+        await update.message.reply_text("Черновик больше недоступен.")
+        return
+    photo = update.message.photo[-1]
+    caption = update.message.caption or ""
+    if _bc_text_length(caption) > BC_MAX_CAPTION:
+        await update.message.reply_text(f"Подпись слишком длинная. Максимум {BC_MAX_CAPTION} символов.")
+        return
+    await db_execute(
+        "UPDATE broadcast_campaigns SET message_type = 'photo', photo_file_id = $2, body = $3, updated_at = now() WHERE id = $1 AND status = 'draft'",
+        (int(campaign_id), photo.file_id, caption),
+    )
+    context.user_data.pop("broadcast_step", None)
+    await _bc_show_editor(update.message, await _bc_get_campaign(int(campaign_id)))
 
 
 async def flag_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3938,6 +5169,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user or not update.message:
         return
 
+    if await _bc_handle_text_input(update, context):
+        return
+
     text_raw = (update.message.text or "").strip()
     mode = get_mode(context)
 
@@ -3949,26 +5183,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=build_menu(is_admin_user(update), mode)
         )
         return
-
-    if is_admin_user(update) and context.user_data.get("awaiting_broadcast"):
-        admin_service_buttons = {
-            BTN_ADMIN_PANEL,
-            BTN_ADMIN_GRANT_30D,
-            BTN_ADMIN_STATS,
-            BTN_ADMIN_BROADCAST,
-            BTN_ADMIN_BACK,
-            "📊 Статистика",
-            "📣 Рассылка",
-            BTN_APPEAL_FREEZE,
-            BTN_DESCRIBE_CASE,
-            BTN_MAIN_MENU,
-        }
-        if text_raw in admin_service_buttons:
-            context.user_data["awaiting_broadcast"] = False
-        else:
-            context.user_data["awaiting_broadcast"] = False
-            await do_broadcast(update, context)
-            return
 
     if is_admin_user(update) and context.user_data.get("awaiting_admin_unlimited_username"):
         if text_raw == BTN_ADMIN_BACK:
@@ -4056,6 +5270,23 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    if text_raw == BTN_UPSCALE:
+        await update.message.reply_text(
+            "📈 <b>Upscale — возможности в проп-трейдинге</b>\n\n"
+            "Хочешь попробовать себя в трейдинге и получить возможность управлять финансируемым торговым аккаунтом?\n\n"
+            "Upscale предлагает:\n\n"
+            "🔹 Торговлю криптовалютами и другими активами\n"
+            "🔹 Торговые челленджи для проверки навыков\n"
+            "🔹 Возможность получить финансируемый аккаунт\n"
+            "🔹 Долю прибыли трейдера до 90%\n"
+            "🔹 Удобный торговый терминал\n\n"
+            "🚀 Изучи платформу, ознакомься с условиями и попробуй свои силы!",
+            parse_mode="HTML",
+            reply_markup=UPSCALE_KB,
+            disable_web_page_preview=True,
+        )
+        return
+
     if text_raw == BTN_APPEAL_FREEZE:
         context.user_data["submenu"] = "appeal_freeze"
         fire_and_forget(asyncio.create_task(track_button_click_bg("appeal_menu_clicks")))
@@ -4087,16 +5318,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if text_raw == BTN_INVITE:
         await update.message.reply_text(
             await build_invite_text(user.id, context.bot),
-            parse_mode="HTML",
-            reply_markup=build_menu(is_admin_user(update), mode)
-        )
-        return
-
-    if text_raw == BTN_ACCESS:
-        access_text = await build_receipt_access_text(user.id, context.bot)
-        offer_text = "\n".join(build_unlimited_offer_lines())
-        await update.message.reply_text(
-            f"⭐ <b>Статус доступа</b>\n\n{access_text}\n\n{offer_text}",
             parse_mode="HTML",
             reply_markup=build_menu(is_admin_user(update), mode)
         )
@@ -4242,6 +5463,7 @@ async def run_bot():
         return
 
     await db_init()
+    await recover_broadcasts_on_startup()
 
     application = (
         Application.builder()
@@ -4259,7 +5481,9 @@ async def run_bot():
     application.add_handler(CommandHandler("grant_unlimited", grant_unlimited_cmd))
     application.add_handler(CommandHandler("user_access", user_access_cmd))
 
+    application.add_handler(CallbackQueryHandler(broadcast_callback, pattern=r"^bc:"))
     application.add_handler(CallbackQueryHandler(flag_callback, pattern=r"^(flag:|flag_yes:|flag_no:)"))
+    application.add_handler(MessageHandler(filters.PHOTO, handle_admin_broadcast_photo))
     application.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
 
@@ -4298,6 +5522,10 @@ async def run_bot():
         logger.error(f"Критическая ошибка: {e}")
     finally:
         logger.info("Остановка бота...")
+        try:
+            await _bc_stop_local_workers(application)
+        except Exception as exc:
+            logger.error("Не удалось штатно приостановить рассылки (%s)", type(exc).__name__)
         try:
             if WEBHOOK_URL:
                 await application.bot.delete_webhook(drop_pending_updates=False)
