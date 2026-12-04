@@ -4439,7 +4439,8 @@ async def _bc_list_campaigns(query, kind: str, page: int):
         condition = "status = 'draft'"
     else:
         condition = "status IN ('completed','cancelled','failed')"
-    total = int(await db_fetchone(f"SELECT COUNT(*) AS n FROM broadcast_campaigns WHERE {condition}")["n"])
+    row = await db_fetchone(f"SELECT COUNT(*) AS n FROM broadcast_campaigns WHERE {condition}")
+    total = int(row["n"] or 0)
     total_pages = max((total + page_size - 1) // page_size, 1)
     page = max(0, min(page, total_pages - 1))
     campaigns = await db_fetchall(
