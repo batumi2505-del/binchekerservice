@@ -73,8 +73,19 @@ BTN_APPEAL_FREEZE = "🛡 Апелляция/заморозка (Bybit)"
 BTN_DESCRIBE_CASE = "📝 Описать кейс"
 BTN_MAIN_MENU = "🏠 Главное меню"
 BTN_WORK_VACANCIES = "💼 Работа"
+BTN_PDF_FO = "🔥 PDF FO вход 🔥"
 WORK_VACANCIES_URL = "https://t.me/addlist/3g3fw9jqZh1jYTAy"
 UPSCALE_URL = "https://t.me/UpscaleTradeBot/?startapp=eyJyZWZDb2RlIjoiVDdaTVYifQ"
+PDF_FO_BANNER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "pdf_fo_banner.jpg")
+PDF_FO_TEXT = (
+    "💫 Усиленный PDF FO трафик!\n\n"
+    "Ищете выгодные условия для работы? Подключайтесь к офферу с конверсией 40%+ и быстрым SLA.\n\n"
+    "⚡ SLA — 30 минут на оплату и прикрепление чека\n\n"
+    "🛡 Без страхового депозита\n\n"
+    "💰 Средний чек — 5 000–10 000\n\n"
+    "📈 Ставка — 7%\n\n"
+    "🤝 ТЛ — 0,5%"
+)
 
 MAX_PDF_SIZE_MB = 15
 INITIAL_RECEIPT_QUOTA = 3
@@ -123,6 +134,10 @@ WORK_VACANCIES_KB = InlineKeyboardMarkup([
 
 UPSCALE_KB = InlineKeyboardMarkup([
     [InlineKeyboardButton("🚀 Перейти в Upscale", url=UPSCALE_URL)],
+])
+
+PDF_FO_KB = InlineKeyboardMarkup([
+    [InlineKeyboardButton("✉️ Написать за подробностями", url="https://t.me/manager_naomi")],
 ])
 
 # =========================
@@ -189,6 +204,7 @@ def build_menu(is_admin: bool, mode: str) -> ReplyKeyboardMarkup:
     receipts_btn = BTN_RECEIPTS_ACTIVE if mode == MODE_RECEIPTS else BTN_RECEIPTS
 
     rows = [
+        [KeyboardButton(BTN_PDF_FO)],
         [KeyboardButton(cards_btn), KeyboardButton(receipts_btn)],
         [KeyboardButton("📚 Помощь"), KeyboardButton("📈 Курс Rapira")],
         [KeyboardButton(BTN_INVITE)],
@@ -1106,6 +1122,20 @@ async def track_button_click_bg(column_name: str):
             await conn.execute(f"UPDATE daily SET {column_name} = COALESCE({column_name}, 0) + 1 WHERE day = $1", day)
 
 
+async def track_pdf_fo_offer_open_bg(user_id: int):
+    try:
+        await _db_connect()
+        assert _db_pool is not None
+
+        async with _db_pool.acquire() as conn:
+            await conn.execute(
+                "INSERT INTO pdf_fo_events (user_id, event_type) VALUES ($1, 'offer_open')",
+                user_id,
+            )
+    except Exception:
+        logger.exception("Не удалось записать открытие PDF FO user_id=%s", user_id)
+
+
 async def get_stats_text() -> str:
     day = today_str()
     await ensure_daily_row(day)
@@ -1146,6 +1176,19 @@ async def get_stats_text() -> str:
             "SELECT COALESCE(SUM(reward_amount),0) AS s FROM referrals WHERE rewarded = 1"
         )
         unlimited_rows = await conn.fetch("SELECT unlimited_until FROM users WHERE unlimited_until IS NOT NULL")
+        pdf_fo_stats = None
+        try:
+            pdf_fo_stats = await conn.fetchrow(
+                """
+                SELECT COUNT(*) AS offer_open
+                FROM pdf_fo_events
+                WHERE event_type = 'offer_open'
+                """
+            )
+        except Exception as exc:
+            if getattr(exc, "sqlstate", None) != "42P01":
+                raise
+            logger.info("Таблица pdf_fo_events ещё не создана; PDF FO статистика недоступна")
 
     today_data = today_row or {
         "starts": 0,
@@ -1167,13 +1210,11 @@ async def get_stats_text() -> str:
     lines = [
         "📊 <b>Статистика</b>",
         "",
+        "📌 <b>Основная статистика</b>",
         f"👥 <b>Пользователей всего</b>: {int(total_users['c'])}",
         f"▶️ <b>/start за всё время</b>: {int(total_starts['s'])}",
         f"💳 <b>Проверок карт за всё время</b>: {int(total_card_requests['r'])}",
         f"🧾 <b>Проверок чеков за всё время</b>: {int(total_receipt_checks['r'])}",
-        f"🔗 <b>Пользователей с invited_by</b>: {int(users_with_invited_by['c'])}",
-        f"✅ <b>Подтверждённых рефералов</b>: {int(confirmed_referrals['c'])}",
-        f"🎁 <b>Выдано реферальных проверок</b>: {int(referral_rewards_total['s'])}",
         f"♾️ <b>Активных безлимитов</b>: {active_unlimited_users}",
         "",
         f"📅 <b>Сегодня ({day})</b>",
@@ -1182,20 +1223,17 @@ async def get_stats_text() -> str:
         f"💳 <b>Проверок карт</b>: {card_requests_today}",
         f"🧾 <b>Проверок чеков</b>: {receipt_checks_today}",
         "",
-        "🧩 <b>Новые разделы за всё время</b>",
-        f"💱 USDT меню: {int(total_button_stats['usdt_menu_clicks'])}",
-        f"🟢 Купить USDT: {int(total_button_stats['usdt_buy_clicks'])}",
-        f"🔴 Продать USDT: {int(total_button_stats['usdt_sell_clicks'])}",
-        f"📌 Разместить объявление: {int(total_button_stats['usdt_ad_clicks'])}",
-        f"🛡 Апелляция/заморозка меню: {int(total_button_stats['appeal_menu_clicks'])}",
+        "👥 <b>Реферальная статистика</b>",
+        f"🔗 <b>Пользователей с invited_by</b>: {int(users_with_invited_by['c'])}",
+        f"✅ <b>Подтверждённых рефералов</b>: {int(confirmed_referrals['c'])}",
+        f"🎁 <b>Начислено доступов за рефералов</b>: {int(referral_rewards_total['s'])}",
         "",
-        "🧩 <b>Новые разделы сегодня</b>",
-        f"💱 USDT меню: {int(today_data.get('usdt_menu_clicks') or 0)}",
-        f"🟢 Купить USDT: {int(today_data.get('usdt_buy_clicks') or 0)}",
-        f"🔴 Продать USDT: {int(today_data.get('usdt_sell_clicks') or 0)}",
-        f"📌 Разместить объявление: {int(today_data.get('usdt_ad_clicks') or 0)}",
-        f"🛡 Апелляция/заморозка меню: {int(today_data.get('appeal_menu_clicks') or 0)}",
+        "🔥 <b>PDF FO</b>",
     ]
+    if pdf_fo_stats is None:
+        lines.append("Нажатий на кнопку меню: — (таблица pdf_fo_events не создана)")
+    else:
+        lines.append(f"Нажатий на кнопку меню: {int(pdf_fo_stats['offer_open'] or 0)}")
     return chr(10).join(lines)
 
 
@@ -5461,6 +5499,16 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     text_raw = (update.message.text or "").strip()
     mode = get_mode(context)
+
+    if text_raw == BTN_PDF_FO:
+        fire_and_forget(asyncio.create_task(track_pdf_fo_offer_open_bg(user.id)))
+        with open(PDF_FO_BANNER_PATH, "rb") as banner:
+            await update.message.reply_photo(
+                photo=banner,
+                caption=PDF_FO_TEXT,
+                reply_markup=PDF_FO_KB,
+            )
+        return
 
     # Раздел апелляций временно отключён: блокируем также старые клавиатуры.
     if text_raw in {BTN_APPEAL_FREEZE, BTN_DESCRIBE_CASE}:
